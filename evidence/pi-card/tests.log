@@ -1,0 +1,44 @@
+✔ actual package publishes failed background setup outcome with no active controls (18.072263ms)
+✔ actual package command cancellation and tree switch retire controls without leaking late output (467.369789ms)
+✔ wire fields are bounded plain text, no invented progress; terminal update reuses ID without actions (1.397592ms)
+✔ exact action event checks version, PID, session, namespace, known card and advertised action (0.279865ms)
+✔ unowned job fails closed and changed current session rejects actions and late results (0.164749ms)
+✔ 32 distinct IDs across terminal jobs, restore and branches; further jobs still get handles but no card (1.502178ms)
+✔ reload reconstructs branch snapshots as interrupted, never restores ownership or late prior-runtime result (0.21317ms)
+✔ child edit permits formerly preexisting files (4.013028ms)
+✔ child edit permits formerly stage-one files (0.93829ms)
+✔ child write permits formerly preexisting files (0.834355ms)
+✔ child write permits formerly stage-one files (0.906501ms)
+✔ child shell modifications are not restored or reported as lock failures (3.318475ms)
+✔ child permits multiple bash calls in one turn without coordination files (1.198839ms)
+✔ nested delegation remains blocked without ownership coordination (0.686949ms)
+✔ terminal API remains present and workflow API is additive (0.187182ms)
+✔ active agents use a responsive horizontal boxed-card widget (0.124293ms)
+✔ workflow owner and session handles are stable (0.105998ms)
+✔ max-token resolution honors per-call, resumed, and profile precedence (0.096591ms)
+✔ profile maxTokens accepts only positive integers (3.998732ms)
+✔ provider discovery includes live user profiles in user and both scopes (1.253632ms)
+✔ file profiles retain user and project precedence over provider profiles (1.358168ms)
+✔ project-only discovery never invokes user providers (0.971773ms)
+✔ provider discovery isolates failures and rejects malformed entries (1.672788ms)
+✔ child max-token override clamps runtime models and terminal calls stay unchanged without a limit (0.133961ms)
+✔ cleanup and failure retention are explicit (0.194906ms)
+✔ agent widget has no development-workflow telemetry (0.036658ms)
+✔ other extensions offer profiles through the global provider map (1.363648ms)
+✔ exceptional workflow timing distinguishes pre-persist and resumed attempts (0.302167ms)
+✔ workflow setup failures retain their original error (2.983427ms)
+✔ background runs return at once and deliver the outcome as a follow-up turn (11.630789ms)
+✔ parallel and chain calls run as one background job each; cancel needs a live job (11.812129ms)
+✔ /subagents cancel reports unknown jobs and an empty queue (0.280877ms)
+✔ stub dispatch retains workflow exclusion and metadata without automatic commits (329.352213ms)
+✔ extensions load in Pi (358.852435ms)
+✔ serial authorized stages preserve red baseline, same-file changes and squash (366.651856ms)
+✔ 1.0 documents breaking removal and caller-managed stage migration (1.318764ms)
+ℹ tests 36
+ℹ suites 0
+ℹ pass 36
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5859.198086

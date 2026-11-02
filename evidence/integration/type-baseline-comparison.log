@@ -1,0 +1,1 @@
+PASS same six diagnostic file/code/column signatures as fresh 1aad421 baseline. Full TypeScript remains red on baseline errors.

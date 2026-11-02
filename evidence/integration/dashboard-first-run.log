@@ -1,0 +1,32 @@
+✔ concurrent session writers preserve each other's jobs and cannot finish foreign rows (13.290766ms)
+✔ a spawned background child persists then renders running and ended state (366.276425ms)
+✖ dashboard file cancellation aborts a live child and shutdown settles only its own session (1017.93075ms)
+✔ narrow rendering wraps task text and strips terminal controls (0.584166ms)
+
+Interrupted while running:
+
+⚠ tests/dashboard.test.mjs (tests/dashboard.test.mjs:1:1)
+✖ tests/dashboard.test.mjs (19983.118287ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 3
+ℹ fail 1
+ℹ cancelled 1
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 19986.106535
+
+✖ failing tests:
+
+test at tests/dashboard.test.mjs:68:1
+✖ dashboard file cancellation aborts a live child and shutdown settles only its own session (1017.93075ms)
+  TypeError: unsubscribe is not a function
+      at Object.shutdown (/home/mark/.herdr/worktrees/pi-subagents-integration/job-cards.ts:116:58)
+      at /home/mark/.herdr/worktrees/pi-subagents-integration/index.ts:241:14
+      at TestContext.<anonymous> (file:///home/mark/.herdr/worktrees/pi-subagents-integration/tests/dashboard.test.mjs:96:40)
+      at async Test.run (node:internal/test_runner/test:1404:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:969:7)
+
+test at tests/dashboard.test.mjs:1:1
+✖ tests/dashboard.test.mjs (19983.118287ms)
+  'Promise resolution is still pending but the event loop has already resolved'

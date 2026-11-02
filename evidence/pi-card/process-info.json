@@ -1,0 +1,25 @@
+{
+  "pane_id": "w2:p1",
+  "shell_pid": 1078012,
+  "foreground_process_group_id": 1078024,
+  "foreground_processes": [
+    {
+      "pid": 1078024,
+      "name": "pi",
+      "argv": [
+        "pi"
+      ],
+      "cmdline": "pi",
+      "cwd": "/tmp/pi-card-b2-vtrCvl"
+    },
+    {
+      "pid": 1078592,
+      "name": "local-fixture-c",
+      "argv": [
+        "local-fixture-child"
+      ],
+      "cmdline": "local-fixture-child",
+      "cwd": "/tmp/pi-card-b2-vtrCvl"
+    }
+  ]
+}

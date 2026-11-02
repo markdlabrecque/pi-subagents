@@ -1,0 +1,91 @@
+pi-card-b2-vtrCvl
+B2 real Pi card QA
+Chat
+Terminal
+live
+Filter
+
+Connected
+
+ovis-test-resident
+Shell
+—
+B2 real Pi card QA
+pi
+—
+New workspace
+
+Agents
+
+pi:
+pi-card-b2-vtrCvl
+B2 real Pi card QA
+—
+Validate actual…
+
+Validate actual background job cards with deterministic local children.
+
+09:19 AM
+
+Local QA fixture. No model invoked. Jobs below use the real Pi subagent lifecycle and child processes.
+
+Plain text
+09:19 AM
+[bg-1] fixture finished
+·
+09:19 AM
+[bg-2] fixture cancelled
+·
+09:19 AM
+task
+Background job bg-1
+
+fixture
+
+Agent
+fixture
+Task
+Complete local fixture after release file
+State
+done
+Elapsed
+1s at update
+Results
+1/1 completed; 0 failed; 0 aborted
+Result
+1/1 subagents completed
+
+### fixture — done
+Deterministic local child completed. No provider invoked.
+
+task
+Background job bg-2
+
+fixture
+
+Agent
+fixture
+Task
+Wait for cancellation from the Ovis card button
+State
+aborted
+Elapsed
+3s at update
+Results
+0/1 completed; 0 failed; 1 aborted
+Result
+0/1 subagents completed
+
+### fixture — aborted
+Reason: Aborted by parent
+Session: /tmp/pi-subagents/1793636382797-1078024-avidow/session-1
+
+Pi
+·
+READY
+GPT-6.1-Sol
+gpt-6.1-sol
+Reasoning off
+·Off
+Working folder:
+pi-card-b2-vtrCvl

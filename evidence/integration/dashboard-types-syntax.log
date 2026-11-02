@@ -1,0 +1,6 @@
+PASS dashboard-state.ts and dashboard.ts strict type check
+PASS index.ts TypeScript syntax/transpile
+PASS job-cards.ts TypeScript syntax/transpile
+PASS dashboard-state.ts TypeScript syntax/transpile
+PASS dashboard.ts TypeScript syntax/transpile
+PASS scripts/pi-card-fixture.ts TypeScript syntax/transpile

@@ -1,0 +1,46 @@
+{
+  "process": {
+    "pane_id": "w2:p1",
+    "shell_pid": 1078012,
+    "foreground_process_group_id": 1078024,
+    "foreground_processes": [
+      {
+        "pid": 1078024,
+        "name": "pi",
+        "argv": [
+          "pi"
+        ],
+        "cmdline": "pi",
+        "cwd": "/tmp/pi-card-b2-vtrCvl"
+      }
+    ]
+  },
+  "agent": {
+    "terminal_id": "term_65f4d832936372",
+    "agent": "pi",
+    "terminal_title": "π - pi-card-b2-vtrCvl",
+    "terminal_title_stripped": "π - pi-card-b2-vtrCvl",
+    "agent_status": "idle",
+    "screen_detection_skipped": true,
+    "agent_session": {
+      "source": "herdr:pi",
+      "agent": "pi",
+      "kind": "path",
+      "value": "/tmp/pi-card-b2-vtrCvl/agent/sessions/qa/2026-11-02T16-19-47-216Z_01a19d0f-4990-750c-9482-d01ce1d7b061.jsonl"
+    },
+    "workspace_id": "w2",
+    "tab_id": "w2:t1",
+    "pane_id": "w2:p1",
+    "focused": false,
+    "state_change_seq": 3,
+    "cwd": "/tmp/pi-card-b2-vtrCvl",
+    "foreground_cwd": "/tmp/pi-card-b2-vtrCvl",
+    "revision": 1
+  },
+  "transcript": {
+    "unwritten": {
+      "id": "2026-11-02T16-19-47-216Z_01a19d0f-4990-750c-9482-d01ce1d7b061",
+      "path": "/tmp/pi-card-b2-vtrCvl/agent/sessions/qa/2026-11-02T16-19-47-216Z_01a19d0f-4990-750c-9482-d01ce1d7b061.jsonl"
+    }
+  }
+}

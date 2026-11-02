@@ -1,0 +1,157 @@
+[
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "run",
+      "w2:p1",
+      "env -u PI_SUBAGENT_CHILD PI_CODING_AGENT_DIR='/tmp/pi-card-b2-vtrCvl/agent' PI_CARD_QA_ROOT='/tmp/pi-card-b2-vtrCvl' HERDR_TEST_SESSION='pi-card-b2-1077856' HERDR_SOCKET='/tmp/pi-card-b2-vtrCvl/config/herdr/sessions/pi-card-b2-1077856/herdr.sock' HERDR_SOCKET_PATH='/tmp/pi-card-b2-vtrCvl/config/herdr/sessions/pi-card-b2-1077856/herdr.sock' HERDR_ENV='1' '/home/mark/.config/nvm/versions/node/v24.20.0/bin/node' '/tmp/pi-card-b2-vtrCvl/pi.mjs' --no-extensions --no-skills --no-prompt-templates -e '/tmp/pi-card-b2-vtrCvl/herdr-agent-state.ts' -e '/tmp/pi-card-b2-vtrCvl/bridge.js' -e '/home/mark/.herdr/worktrees/pi-subagents-card/scripts/pi-card-fixture.ts' --session '/tmp/pi-card-b2-vtrCvl/agent/sessions/qa/2026-11-02T00-00-00-000Z_874f092a-951a-4a49-9329-f5ec4042c353.jsonl'"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "send-text",
+      "w2:p1",
+      "/card-qa complete"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "send-keys",
+      "w2:p1",
+      "enter"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "send-text",
+      "w2:p1",
+      "/card-qa cancel"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "send-keys",
+      "w2:p1",
+      "enter"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "send-text",
+      "w2:p1",
+      "/reload"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "send-keys",
+      "w2:p1",
+      "enter"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "send-text",
+      "w2:p1",
+      "/new"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "send-keys",
+      "w2:p1",
+      "enter"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "pane",
+      "read",
+      "w2:p1",
+      "--source",
+      "recent-unwrapped",
+      "--lines",
+      "160"
+    ],
+    "exitCode": 0,
+    "stdout": "\n ▀▀█  v1.5.0\n █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\n Press ctrl+o to show full startup help and loaded resources.\n\n Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.\n\n[Extensions]\n  bridge.js, herdr-agent-state.ts, pi-card-fixture.ts\n\n\n\n ✓ New session started\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\n─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n/tmp/pi-card-b2-vtrCvl\n0.0%/0 (auto)                                                                                                                         unknown\n",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-card-b2-1077856",
+      "server",
+      "stop"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  }
+]

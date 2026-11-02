@@ -1,0 +1,8 @@
+{"time":"2026-11-02T16:19:37.696Z","event":"herdr.rpc.failed","episode_id":"5fe5dd16-cc5f-492a-a3c1-33ac1d8b6881","operation":"ping","code":"connect_failed","failures":1,"suppressed":0,"since_first_failure_ms":0,"request_id":"br-mvzgsehs-1","phase":"connect","elapsed_ms":0,"timeout_ms":10000,"pending":0}
+{"time":"2026-11-02T16:19:37.898Z","event":"herdr.rpc.recovered","episode_id":"5fe5dd16-cc5f-492a-a3c1-33ac1d8b6881","operation":"ping","code":"connect_failed","failures":2,"suppressed":1,"since_first_failure_ms":202,"request_id":"br-mvzgsekl-3","phase":"response","elapsed_ms":101,"connect_ms":0,"timeout_ms":10000,"pending":0}
+Rust PTY host unavailable (/tmp/ovis-card-b2-ic8ZIf/crates/pty-sidecar/target/release/ovis-pty-sidecar: ENOENT)
+PTY host: Node
+PASS real Pi start/completion and Ovis-button cancellation, desktop/phone, stale replay {"root":"/tmp/pi-card-b2-vtrCvl","paneId":"w2:p1","port":46045,"pid":1078024}
+{"time":"2026-11-02T16:19:47.452Z","event":"websocket.failed","episode_id":"3179e4b8-728d-4bf7-8e13-dca59f56ae30","operation":"local","code":"closed","failures":1,"suppressed":0,"since_first_failure_ms":0,"close_code":1005}
+{"time":"2026-11-02T16:19:47.456Z","event":"client.connection_trace","client_reported":true,"client_id":"111edf60-1ff3-481b-91be-2e6410885eb5","target":"local","events":[{"seq":1,"at":1793636379949,"connection":1,"kind":"connect","socket_state":0,"visibility":"visible","online":true,"attempt":0},{"seq":2,"at":1793636379984,"connection":1,"kind":"open","socket_state":1,"visibility":"visible","online":true,"elapsed_ms":35},{"seq":3,"at":1793636387452,"connection":1,"kind":"pagehide","socket_state":1,"visibility":"visible","online":true,"pending":0}]}
+Isolated diagnostics retained at /tmp/pi-card-b2-vtrCvl

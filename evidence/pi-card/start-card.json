@@ -1,0 +1,36 @@
+{
+  "card": {
+    "version": 1,
+    "id": "subagents:04b37c1c-f0e0-4d57-8fa5-445f54d33c72",
+    "kind": "task",
+    "title": "Background job bg-1",
+    "subtitle": "fixture",
+    "fields": [
+      {
+        "label": "Agent",
+        "value": "fixture"
+      },
+      {
+        "label": "Task",
+        "value": "Complete local fixture after release file"
+      },
+      {
+        "label": "State",
+        "value": "running"
+      },
+      {
+        "label": "Elapsed",
+        "value": "0s at update"
+      }
+    ],
+    "actions": [
+      {
+        "id": "cancel",
+        "label": "Cancel job"
+      }
+    ],
+    "updatedAt": 1793636379495
+  },
+  "revision": "8649ee05-731f-44e0-b585-ee582e35d350",
+  "binding": "6e5ca6ec81ae2663ec317b5f6b8fcd3dda7eaea64ccd41723c329bae9570c503"
+}

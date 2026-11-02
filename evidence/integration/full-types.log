@@ -1,0 +1,19 @@
+agents.ts(70,62): error TS18048: 'parsedMaxTokens' is possibly 'undefined'.
+index.ts(301,13): error TS2322: Type '{}' is not assignable to type 'AgentScope'.
+index.ts(306,13): error TS2322: Type '{ maxTokens?: number | undefined; model?: string | undefined; cwd?: string | undefined; thinking: unknown; agent: string; task: string; }[]' is not assignable to type 'TaskSpec[]'.
+  Type '{ maxTokens?: number | undefined; model?: string | undefined; cwd?: string | undefined; thinking: unknown; agent: string; task: string; }' is not assignable to type 'TaskSpec'.
+    Types of property 'thinking' are incompatible.
+      Type 'unknown' is not assignable to type 'ThinkingLevel | undefined'.
+index.ts(543,11): error TS2322: Type '(_id: string, params: { agentScope: unknown; }, _signal: AbortSignal | undefined, _onUpdate: AgentToolUpdateCallback<unknown> | undefined, ctx: ExtensionToolContext) => Promise<...>' is not assignable to type '(toolCallId: string, params: { agentScope: unknown; }, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<unknown> | undefined, ctx: ExtensionToolContext) => Promise<...>'.
+  Type 'Promise<{ content: { type: "text"; text: string; }[]; }>' is not assignable to type 'Promise<AgentToolResult<unknown>>'.
+    Property 'details' is missing in type '{ content: { type: "text"; text: string; }[]; }' but required in type 'AgentToolResult<unknown>'.
+index.ts(544,13): error TS2322: Type '{}' is not assignable to type 'AgentScope'.
+index.ts(569,11): error TS2322: Type '(_id: string, params: { maxTokens?: number | undefined; model?: string | undefined; agent?: string | undefined; jobId?: string | undefined; task?: string | undefined; cwd?: string | undefined; ... 12 more ...; agentScope: unknown; }, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<...> | undefined...' is not assignable to type '(toolCallId: string, params: { maxTokens?: number | undefined; model?: string | undefined; agent?: string | undefined; jobId?: string | undefined; task?: string | undefined; cwd?: string | undefined; ... 12 more ...; agentScope: unknown; }, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<...> | un...'.
+  Type 'Promise<{ content: { type: string; text: string; }[]; details: Details; }>' is not assignable to type 'Promise<AgentToolResult<unknown>>'.
+    Type '{ content: { type: string; text: string; }[]; details: Details; }' is not assignable to type 'AgentToolResult<unknown>'.
+      Types of property 'content' are incompatible.
+        Type '{ type: string; text: string; }[]' is not assignable to type '(TextContent | ImageContent)[]'.
+          Type '{ type: string; text: string; }' is not assignable to type 'TextContent | ImageContent'.
+            Type '{ type: string; text: string; }' is not assignable to type 'TextContent'.
+              Types of property 'type' are incompatible.
+                Type 'string' is not assignable to type '"text"'.
