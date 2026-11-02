@@ -1,0 +1,20 @@
+id = "markdlabrecque.pi-subagents"
+name = "Pi subagents"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Background pi subagents: running jobs, results and cancellation"
+platforms = ["linux", "macos"]
+
+[[panes]]
+id = "subagents"
+title = "Pi subagents"
+placement = "tab"
+command = ["node", "dashboard.ts"]
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "subagents"
+title = "Open subagent dashboard"
+contexts = ["workspace"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "markdlabrecque.pi-subagents", "--entrypoint", "subagents", "--focus"]
+platforms = ["linux", "macos"]

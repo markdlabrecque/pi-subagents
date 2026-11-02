@@ -40,6 +40,20 @@ You can also manage them yourself without asking the agent: `/subagents` lists r
 
 Background runs need a long-lived session (interactive or RPC). In print mode (`-p`) Pi exits when the parent finishes its turn, which kills the child. Ending the session cancels all background jobs. The main agent's own edits are not covered by the file guard, so a background child and the parent can touch the same file.
 
+### Herdr pane dashboard prototype
+
+Link this checkout with `herdr plugin link "$PWD" --enabled`, then open:
+
+```sh
+herdr plugin pane open --plugin markdlabrecque.pi-subagents --entrypoint subagents --focus
+```
+
+The pane runs `node dashboard.ts` with Node 22.18+ or 24+. It shows background jobs across local Pi sessions, including elapsed time, task, working directory and results. Use `j`/`k` or arrows to select, `c` then `y` to cancel, and `q` to leave. It is a terminal pane, so Ovis can display it without client changes. Started and completed tool messages include the open command.
+
+State lives in `~/.pi/agent/subagents/state.json`, or under `PI_CODING_AGENT_DIR`. `PI_SUBAGENTS_STATE_DIR` overrides the directory for both Pi and the dashboard. Cancellation writes a request under `cancel/<registry-id>`; only its owning Pi instance consumes it. A one-second heartbeat marks jobs stale after 15 seconds without updates or when their owner exits. Stale jobs cannot be cancelled. Ended records expire on the next write after 24 hours. Task and result text remain on local disk with private file permissions, not in the plugin config.
+
+For a read-only snapshot run `node dashboard.ts --once`. Scripted cancellation uses `node dashboard.ts --cancel <registry-id>`, not the session-local `bg-1` label. Validation: `env -u PI_SUBAGENT_CHILD node --test tests/*.test.mjs`.
+
 Parallel mode is used only when the parent explicitly supplies `tasks`. Limits are 8 tasks, 4 concurrent tasks, 30 minutes per child, and 50 KB of model-visible output per child.
 
 ## Agent profiles

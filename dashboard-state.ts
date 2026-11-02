@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import { constants } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { randomUUID } from "node:crypto";
@@ -14,6 +15,9 @@ export const dashboardHint = "Dashboard: herdr plugin pane open --plugin markdla
 export const defaultStateDir = () => process.env.PI_SUBAGENTS_STATE_DIR
   ?? path.join(process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent"), "subagents");
 const validId = (id: string) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id);
+export function jobIsStale(job: DashboardJob, now = Date.now()): boolean {
+  return job.status === "running" && (now - job.updatedAt > 15_000 || !processAlive(job.pid));
+}
 export function processAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error: any) { return error.code !== "ESRCH"; }
 }
@@ -77,10 +81,51 @@ export class DashboardStore {
     await this.mutate(state => state.jobs.push({ ...input, id, owner: this.owner, pid: process.pid, status: "running", updatedAt: Date.now() }));
     return id;
   }
+  async tick(ids: string[]): Promise<string[]> {
+    const cancelled: string[] = [];
+    for (const id of ids) {
+      if (!validId(id) || !id.startsWith(`${this.owner}-`)) continue;
+      const file = path.join(this.dir, "cancel", id);
+      let handle: fs.FileHandle | undefined;
+      try {
+        handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const info = await handle.stat();
+        if (!info.isFile() || info.size > 512) continue;
+        const request = JSON.parse(await handle.readFile("utf8"));
+        const age = Date.now() - request.requestedAt;
+        if (request.owner === this.owner && Number.isFinite(request.requestedAt) && age >= 0 && age < 15_000) cancelled.push(id);
+      } catch (error: any) {
+        if (!["ENOENT", "ELOOP"].includes(error.code) && !(error instanceof SyntaxError)) throw error;
+      } finally {
+        await handle?.close();
+        await fs.unlink(file).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
+      }
+    }
+    await this.mutate(state => {
+      for (const job of state.jobs) if (job.owner === this.owner && job.status === "running" && ids.includes(job.id)) job.updatedAt = Date.now();
+    });
+    return cancelled;
+  }
   async finish(id: string, status: Exclude<JobStatus, "running">, detail: string): Promise<void> {
     await this.mutate(state => {
       const job = state.jobs.find(job => job.id === id && job.owner === this.owner);
       if (job) Object.assign(job, { status, detail: detail.slice(0, 2000), endedAt: Date.now(), updatedAt: Date.now() });
     });
+    if (validId(id) && id.startsWith(`${this.owner}-`)) await fs.unlink(path.join(this.dir, "cancel", id)).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
+  }
+}
+
+/** Request only a current, live job from the persisted registry, never an arbitrary path or PID. */
+export async function requestCancel(id: string, dir = defaultStateDir()): Promise<void> {
+  if (!validId(id)) throw new Error("Invalid dashboard job ID");
+  const job = (await readDashboardState(dir)).jobs.find(job => job.id === id);
+  if (!job || job.status !== "running" || jobIsStale(job)) throw new Error("Job is no longer running");
+  const cancelDir = path.join(dir, "cancel");
+  await fs.mkdir(cancelDir, { recursive: true, mode: 0o700 });
+  const file = path.join(cancelDir, id);
+  const handle = await fs.open(file, "wx", 0o600).catch((error: any) => { if (error.code !== "EEXIST") throw error; });
+  if (handle) {
+    try { await handle.writeFile(JSON.stringify({ owner: job.owner, requestedAt: Date.now() })); }
+    finally { await handle.close(); }
   }
 }

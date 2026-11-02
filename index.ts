@@ -9,7 +9,7 @@ import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { discoverAgents, type AgentConfig, type AgentScope } from "./agents.ts";
 import { renderAgentGrid, type AgentCard } from "./widget-layout.ts";
-import { DashboardStore } from "./dashboard-state.ts";
+import { DashboardStore, dashboardHint } from "./dashboard-state.ts";
 const DASHBOARD_DIR = process.env.PI_SUBAGENTS_STATE_DIR ?? path.join(getAgentDir(), "subagents");
 
 const MAX_TASKS = 8;
@@ -176,9 +176,29 @@ export default function (pi: ExtensionAPI) {
   const closingWorkflows = new Set<string>();
   const closingAgents = new Set<string>();
   const closingWorkflowRequests = new Map<string, Promise<string>>();
-  const backgroundJobs = new Map<string, { controller: AbortController; agent: string; task: string; startedAt: number; cancelled: boolean }>();
+  const backgroundJobs = new Map<string, { controller: AbortController; agent: string; task: string; startedAt: number; cancelled: boolean; dashboardId: string }>();
   const dashboard = new DashboardStore(DASHBOARD_DIR);
+  const backgroundRuns = new Set<Promise<void>>();
   let backgroundSeq = 0; let shuttingDown = false;
+  let dashboardTimer: ReturnType<typeof setInterval> | undefined;
+  let pollingDashboard = false;
+  const dashboardError = (error: unknown) => {
+    const message = `Subagent dashboard: ${error instanceof Error ? error.message : String(error)}`;
+    if (widgetCtx?.hasUI) widgetCtx.ui.notify(message, "error"); else console.error(message);
+  };
+  const startDashboardPolling = () => {
+    if (dashboardTimer) return;
+    dashboardTimer = setInterval(async () => {
+      if (pollingDashboard || shuttingDown || !backgroundJobs.size) return;
+      pollingDashboard = true;
+      try {
+        const cancelled = await dashboard.tick([...backgroundJobs.values()].map(job => job.dashboardId));
+        for (const [jobId, job] of backgroundJobs) if (cancelled.includes(job.dashboardId)) cancelBackground(jobId);
+      } catch (error) { dashboardError(error); }
+      finally { pollingDashboard = false; }
+    }, 1000);
+    dashboardTimer.unref();
+  };
   let widgetCtx: ExtensionContext | undefined;
   const updateWidget = () => {
     if (!widgetCtx?.hasUI) return;
@@ -208,10 +228,13 @@ export default function (pi: ExtensionAPI) {
     }));
   };
   pi.on("session_start", async (_e, ctx) => { widgetCtx = ctx; shuttingDown = false; await removeOldFailedRuns(); updateWidget(); });
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", async () => {
     shuttingDown = true;
+    clearInterval(dashboardTimer); dashboardTimer = undefined;
     for (const job of backgroundJobs.values()) { job.cancelled = true; job.controller.abort(); }
+    await Promise.all([...backgroundJobs.values()].map(job => dashboard.finish(job.dashboardId, "aborted", "Parent session shut down").catch(dashboardError)));
     for (const [id, child] of children) { const task = active.get(id); if (task) task.status = "aborted"; child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 5000); }
+    await Promise.all([...backgroundRuns]);
     active.clear(); widgetCtx = undefined;
   });
 
@@ -463,22 +486,28 @@ export default function (pi: ExtensionAPI) {
     if (!specs.length) throw new Error("background needs agent+task, tasks, or chain");
     const agent = params.tasks?.length ? `parallel: ${specs.map(s => s.agent).join(", ")}` : params.chain?.length ? `chain: ${specs.map(s => s.agent).join(" → ")}` : specs[0].agent;
     const jobId = `bg-${++backgroundSeq}`;
-    const job = { controller: new AbortController(), agent, task: specs[0].task, startedAt: Date.now(), cancelled: false };
+    const job = { controller: new AbortController(), agent, task: specs[0].task, startedAt: Date.now(), cancelled: false, dashboardId: "" };
     const dashboardId = await dashboard.start({ jobId, agent, task: job.task, startedAt: job.startedAt, cwd: ctx.cwd,
       session: ctx.sessionManager?.getSessionId() ?? "ephemeral" });
+    job.dashboardId = dashboardId;
+    if (shuttingDown) { await dashboard.finish(dashboardId, "aborted", "Parent session shut down during startup"); throw new Error("Parent session is shutting down"); }
     backgroundJobs.set(jobId, job);
+    startDashboardPolling();
     let failed = false;
-    void runSubagent({ ...params, background: undefined }, job.controller.signal, undefined, ctx).then(
+    const completion = runSubagent({ ...params, background: undefined }, job.controller.signal, undefined, ctx).then(
       result => { failed = result.details.results.some(r => r.status !== "done"); return result.content.map(c => c.text).join("\n"); },
       (error: any) => { failed = true; return `Background subagent failed: ${error?.message ?? String(error)}`; },
     ).then(async text => {
-      await dashboard.finish(dashboardId, job.cancelled ? "aborted" : failed ? "failed" : "done", text);
+      await dashboard.finish(dashboardId, job.cancelled ? "aborted" : failed ? "failed" : "done", text).catch(dashboardError);
       backgroundJobs.delete(jobId);
+      if (!backgroundJobs.size) { clearInterval(dashboardTimer); dashboardTimer = undefined; }
       if (shuttingDown) return;
-      pi.sendMessage({ customType: "subagent-background-result", display: true, content: `[${jobId}] ${job.agent} ${job.cancelled ? "cancelled" : "finished"}\n\n${text}`, details: { jobId, agent: job.agent } },
+      pi.sendMessage({ customType: "subagent-background-result", display: true, content: `[${jobId}] ${job.agent} ${job.cancelled ? "cancelled" : "finished"}\n\n${text}\n\n${dashboardHint}`,  details: { jobId, agent: job.agent } },
         { triggerTurn: !job.cancelled, deliverAs: "followUp" });
-    });
-    return { content: [{ type: "text" as const, text: `Started background subagent ${jobId} (${agent}). Its result will arrive as a follow-up message; do not wait or poll for it. Cancel with { action: "cancel", jobId: "${jobId}" }.` }],
+    }).catch(dashboardError);
+    backgroundRuns.add(completion);
+    void completion.then(() => backgroundRuns.delete(completion));
+    return { content: [{ type: "text" as const, text: `Started background subagent ${jobId} (${agent}). Its result will arrive as a follow-up message; do not wait or poll for it. Cancel with { action: "cancel", jobId: "${jobId}" }.\n\n${dashboardHint}` }],
       details: { mode: "single", results: [], jobId } as Details };
   };
 

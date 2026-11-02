@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, stat, symlink } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { DashboardStore, readDashboardState } from "../dashboard-state.ts";
+import { DashboardStore, readDashboardState, requestCancel, jobIsStale } from "../dashboard-state.ts";
 import { renderDashboard } from "../dashboard.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -50,17 +50,53 @@ test("a spawned background child persists then renders running and ended state",
   const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => "qa-session" }, modelRegistry: { find() {} } };
   const result = await tools.get("subagent").execute("test", { agent: "reviewer", task: "Real background child fixture", background: true, agentScope: "project", confirmProjectAgents: false }, undefined, undefined, ctx);
   assert.equal(result.details.jobId, "bg-1");
+  assert.match(result.content[0].text, /Dashboard: herdr plugin pane open --plugin markdlabrecque.pi-subagents --entrypoint subagents --focus/);
   let state = await readDashboardState(process.env.PI_SUBAGENTS_STATE_DIR);
   assert.equal(state.jobs[0].status, "running");
   assert.match(renderDashboard(state.jobs).join("\n"), /reviewer.*running/);
   for (let i = 0; i < 100 && !messages.length; i++) await new Promise(r => setTimeout(r, 20));
   assert.equal(messages.length, 1);
+  assert.match(messages[0].content, /Dashboard: herdr plugin pane open/);
   state = await readDashboardState(process.env.PI_SUBAGENTS_STATE_DIR);
   assert.equal(state.jobs[0].status, "done");
   assert.match(renderDashboard(state.jobs).join("\n"), /background child complete/);
   const once = spawnSync(process.execPath, [path.join(root, "dashboard.ts"), "--once"], { encoding: "utf8" });
   assert.equal(once.status, 0, once.stderr);
   assert.match(once.stdout, /qa-session/);
+});
+
+test("dashboard file cancellation aborts a live child and shutdown settles only its own session", async t => {
+  const cwd = path.join(dir, "cancel-project");
+  await mkdir(path.join(cwd, ".pi/agents"), { recursive: true });
+  await writeFile(path.join(cwd, ".pi/agents/reviewer.md"), "---\nname: reviewer\ndescription: fixture\n---\nReview.\n");
+  const script = path.join(cwd, "child.cjs");
+  await writeFile(script, "setInterval(() => {}, 1000);");
+  const prior = process.argv[1]; process.argv[1] = script;
+  t.after(() => { process.argv[1] = prior; });
+  function runtime(session) {
+    const tools = new Map(), messages = [], hooks = new Map();
+    extension({ on(n, fn) { hooks.set(n, fn); }, events: { on() {} }, registerCommand() {}, registerTool(t) { tools.set(t.name, t); }, getThinkingLevel() { return "off"; }, sendMessage(m, options) { messages.push({ m, options }); } });
+    const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => session }, modelRegistry: { find() {} } };
+    return { messages, hooks, start: () => tools.get("subagent").execute("test", { agent: "reviewer", task: "Wait for cancellation", background: true, agentScope: "project", confirmProjectAgents: false }, undefined, undefined, ctx) };
+  }
+  const a = runtime("cancel-a"), b = runtime("cancel-b");
+  t.after(async () => { await a.hooks.get("session_shutdown")(); await b.hooks.get("session_shutdown")(); });
+  await Promise.all([a.start(), b.start()]);
+  let state = await readDashboardState(process.env.PI_SUBAGENTS_STATE_DIR);
+  const rowA = state.jobs.find(j => j.session === "cancel-a"), rowB = state.jobs.find(j => j.session === "cancel-b");
+  assert.notEqual(rowA.id, rowB.id);
+  await requestCancel(rowA.id, process.env.PI_SUBAGENTS_STATE_DIR);
+  for (let i = 0; i < 150 && !a.messages.length; i++) await new Promise(r => setTimeout(r, 20));
+  assert.equal(a.messages.length, 1);
+  assert.equal(a.messages[0].options.triggerTurn, false);
+  assert.match(a.messages[0].m.content, /cancelled/);
+  state = await readDashboardState(process.env.PI_SUBAGENTS_STATE_DIR);
+  assert.equal(state.jobs.find(j => j.id === rowA.id).status, "aborted");
+  assert.equal(state.jobs.find(j => j.id === rowB.id).status, "running");
+  await b.hooks.get("session_shutdown")();
+  state = await readDashboardState(process.env.PI_SUBAGENTS_STATE_DIR);
+  assert.equal(state.jobs.find(j => j.id === rowB.id).status, "aborted");
+  assert.equal(b.messages.length, 0, "shutdown never posts a follow-up into another session");
 });
 
 test("narrow rendering wraps task text and strips terminal controls", () => {
