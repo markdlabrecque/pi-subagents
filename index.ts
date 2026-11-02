@@ -9,6 +9,7 @@ import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { discoverAgents, type AgentConfig, type AgentScope } from "./agents.ts";
 import { renderAgentGrid, type AgentCard } from "./widget-layout.ts";
+import { createJobCards } from "./job-cards.ts";
 
 const MAX_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -176,6 +177,7 @@ export default function (pi: ExtensionAPI) {
   const closingWorkflowRequests = new Map<string, Promise<string>>();
   const backgroundJobs = new Map<string, { controller: AbortController; agent: string; task: string; startedAt: number; cancelled: boolean }>();
   let backgroundSeq = 0; let shuttingDown = false;
+  const jobCards = createJobCards(pi, id => cancelBackground(id));
   let widgetCtx: ExtensionContext | undefined;
   const updateWidget = () => {
     if (!widgetCtx?.hasUI) return;
@@ -204,9 +206,14 @@ export default function (pi: ExtensionAPI) {
       },
     }));
   };
-  pi.on("session_start", async (_e, ctx) => { widgetCtx = ctx; shuttingDown = false; await removeOldFailedRuns(); updateWidget(); });
+  pi.on("session_start", async (_e, ctx) => { widgetCtx = ctx; shuttingDown = false; jobCards.restore(ctx); await removeOldFailedRuns(); updateWidget(); });
+  pi.on("session_tree", (_e, ctx) => {
+    for (const id of backgroundJobs.keys()) cancelBackground(id);
+    jobCards.restore(ctx);
+  });
   pi.on("session_shutdown", () => {
     shuttingDown = true;
+    jobCards.shutdown();
     for (const job of backgroundJobs.values()) { job.cancelled = true; job.controller.abort(); }
     for (const [id, child] of children) { const task = active.get(id); if (task) task.status = "aborted"; child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 5000); }
     active.clear(); widgetCtx = undefined;
@@ -426,7 +433,8 @@ export default function (pi: ExtensionAPI) {
   const cancelBackground = (jobId: string | undefined): boolean => {
     const job = jobId ? backgroundJobs.get(jobId) : undefined;
     if (!job) return false;
-    job.cancelled = true; job.controller.abort(); return true;
+    if (!job.cancelled) { job.cancelled = true; job.controller.abort(); jobCards.cancelling(jobId!); }
+    return true;
   };
   const describeJobs = () => [...backgroundJobs].map(([jobId, j]) => `${jobId}: ${j.agent} running ${Math.floor((Date.now() - j.startedAt) / 1000)}s — ${j.task.slice(0, 80)}`);
 
@@ -462,12 +470,23 @@ export default function (pi: ExtensionAPI) {
     const jobId = `bg-${++backgroundSeq}`;
     const job = { controller: new AbortController(), agent, task: specs[0].task, startedAt: Date.now(), cancelled: false };
     backgroundJobs.set(jobId, job);
+    const card = jobCards.start(jobId, agent, specs.map(s => s.task).join("\n"), job.startedAt);
     void runSubagent({ ...params, background: undefined }, job.controller.signal, undefined, ctx).then(
-      result => result.content.map(c => c.text).join("\n"),
-      (error: any) => `Background subagent failed: ${error?.message ?? String(error)}`,
+      result => {
+        const results = result.details.results;
+        const done = results.filter(r => r.status === "done").length;
+        const text = result.content.map(c => c.text).join("\n");
+        jobCards.finish(card, job.cancelled ? "aborted" : done === results.length ? "done" : "failed", text,
+          `${done}/${specs.length} completed; ${results.filter(r => r.status === "failed").length} failed; ${results.filter(r => r.status === "aborted").length} aborted`);
+        return text;
+      },
+      (error: any) => {
+        const text = `Background subagent failed: ${error?.message ?? String(error)}`;
+        jobCards.finish(card, job.cancelled ? "aborted" : "failed", text); return text;
+      },
     ).then(text => {
       backgroundJobs.delete(jobId);
-      if (shuttingDown) return;
+      if (shuttingDown || !jobCards.isCurrent(card)) return;
       pi.sendMessage({ customType: "subagent-background-result", display: true, content: `[${jobId}] ${job.agent} ${job.cancelled ? "cancelled" : "finished"}\n\n${text}`, details: { jobId, agent: job.agent } },
         { triggerTurn: !job.cancelled, deliverAs: "followUp" });
     });
