@@ -53,6 +53,8 @@ export function createJobCards(pi: ExtensionAPI, cancel: (id: string) => boolean
     if (!j || j.state !== "running") return;
     // Synchronous ownership/state check and cancellation. The bridge owns revision validation.
     if (cancel(j.jobId)) {
+      // The package cancellation path may already have published this transition.
+      if (j.state !== "running") return;
       j.state = "cancelling";
     } else {
       j.state = "interrupted"; j.endedAt = Date.now(); j.result = "Job is no longer owned by this runtime.";
@@ -100,6 +102,7 @@ export function createJobCards(pi: ExtensionAPI, cancel: (id: string) => boolean
       handle.id = j.id; occupied.add(j.id); jobs.set(j.id, j); save(); publish(j); return handle;
     },
     isCurrent(handle: CardHandle) { return handle.epoch === epoch; },
+    suspend() { epoch++; ctx = undefined; session = undefined; },
     cancelling(jobId: string) {
       for (const j of jobs.values()) if (j.jobId === jobId && j.state === "running") { j.state = "cancelling"; save(); publish(j); }
     },

@@ -1,0 +1,19 @@
+../../../../../tmp/pi-card-base-gcK2G0/agents.ts(70,62): error TS18048: 'parsedMaxTokens' is possibly 'undefined'.
+../../../../../tmp/pi-card-base-gcK2G0/index.ts(267,13): error TS2322: Type '{}' is not assignable to type 'AgentScope'.
+../../../../../tmp/pi-card-base-gcK2G0/index.ts(272,13): error TS2322: Type '{ agent: string; task: string; cwd?: string | undefined; model?: string | undefined; thinking: unknown; maxTokens?: number | undefined; }[]' is not assignable to type 'TaskSpec[]'.
+  Type '{ agent: string; task: string; cwd?: string | undefined; model?: string | undefined; thinking: unknown; maxTokens?: number | undefined; }' is not assignable to type 'TaskSpec'.
+    Types of property 'thinking' are incompatible.
+      Type 'unknown' is not assignable to type 'ThinkingLevel | undefined'.
+../../../../../tmp/pi-card-base-gcK2G0/index.ts(485,11): error TS2322: Type '(_id: string, params: { agentScope: unknown; }, _signal: AbortSignal | undefined, _onUpdate: AgentToolUpdateCallback<unknown> | undefined, ctx: ExtensionToolContext) => Promise<...>' is not assignable to type '(toolCallId: string, params: { agentScope: unknown; }, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<unknown> | undefined, ctx: ExtensionToolContext) => Promise<...>'.
+  Type 'Promise<{ content: { type: "text"; text: string; }[]; }>' is not assignable to type 'Promise<AgentToolResult<unknown>>'.
+    Property 'details' is missing in type '{ content: { type: "text"; text: string; }[]; }' but required in type 'AgentToolResult<unknown>'.
+../../../../../tmp/pi-card-base-gcK2G0/index.ts(486,13): error TS2322: Type '{}' is not assignable to type 'AgentScope'.
+../../../../../tmp/pi-card-base-gcK2G0/index.ts(511,11): error TS2322: Type '(_id: string, params: { action: unknown; lifecycle: unknown; workflowId?: string | undefined; agentId?: string | undefined; agent?: string | undefined; task?: string | undefined; cwd?: string | undefined; ... 11 more ...; timeoutMinutes?: number | undefined; }, signal: AbortSignal | undefined, onUpdate: AgentToolUpd...' is not assignable to type '(toolCallId: string, params: { action: unknown; lifecycle: unknown; workflowId?: string | undefined; agentId?: string | undefined; agent?: string | undefined; task?: string | undefined; cwd?: string | undefined; ... 11 more ...; timeoutMinutes?: number | undefined; }, signal: AbortSignal | undefined, onUpdate: Agent...'.
+  Type 'Promise<{ content: { type: string; text: string; }[]; details: Details; }>' is not assignable to type 'Promise<AgentToolResult<unknown>>'.
+    Type '{ content: { type: string; text: string; }[]; details: Details; }' is not assignable to type 'AgentToolResult<unknown>'.
+      Types of property 'content' are incompatible.
+        Type '{ type: string; text: string; }[]' is not assignable to type '(ImageContent | TextContent)[]'.
+          Type '{ type: string; text: string; }' is not assignable to type 'ImageContent | TextContent'.
+            Type '{ type: string; text: string; }' is not assignable to type 'TextContent'.
+              Types of property 'type' are incompatible.
+                Type 'string' is not assignable to type '"text"'.

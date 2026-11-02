@@ -1,0 +1,400 @@
+{
+  "ok": true,
+  "reloadRestored": true,
+  "newSessionIsolated": true,
+  "root": "/tmp/pi-card-b2-vtrCvl",
+  "ovis": "/tmp/ovis-card-b2-ic8ZIf",
+  "b1Revision": "3d893142f1ab2c669e9aaf8e1e07befec5d387a0",
+  "bridgeSha256": "3cc972b5b418263b3ccca25fac9f93eca30969fd2fbee677e30e0d60269ceed4",
+  "herdrIntegrationSha256": "2c5272d732b475bbf91a027203b1f98d25fe43d2c1402530a442b288aeaca1e4",
+  "piVersion": "1.5.0",
+  "revision": "92411d546765b25961d40b7ae720c492c1cb69a9",
+  "paneId": "w2:p1",
+  "port": 46045,
+  "ready": {
+    "pid": 1078024,
+    "sessionFile": "/tmp/pi-card-b2-vtrCvl/agent/sessions/qa/2026-11-02T00-00-00-000Z_874f092a-951a-4a49-9329-f5ec4042c353.jsonl"
+  },
+  "browser": "156.0.8078.47",
+  "errors": [],
+  "children": [
+    {
+      "event": "started",
+      "pid": 1078592,
+      "parent": 1078024,
+      "task": "Task: Complete local fixture after release file"
+    },
+    {
+      "event": "completed",
+      "pid": 1078592,
+      "parent": 1078024,
+      "task": "Task: Complete local fixture after release file"
+    },
+    {
+      "event": "started",
+      "pid": 1079783,
+      "parent": 1078024,
+      "task": "Task: Wait for cancellation from the Ovis card button"
+    },
+    {
+      "event": "SIGTERM",
+      "pid": 1079783,
+      "parent": 1078024,
+      "task": "Task: Wait for cancellation from the Ovis card button"
+    }
+  ],
+  "finalCards": [
+    {
+      "card": {
+        "version": 1,
+        "id": "subagents:04b37c1c-f0e0-4d57-8fa5-445f54d33c72",
+        "kind": "task",
+        "title": "Background job bg-1",
+        "subtitle": "fixture",
+        "fields": [
+          {
+            "label": "Agent",
+            "value": "fixture"
+          },
+          {
+            "label": "Task",
+            "value": "Complete local fixture after release file"
+          },
+          {
+            "label": "State",
+            "value": "done"
+          },
+          {
+            "label": "Elapsed",
+            "value": "1s at update"
+          },
+          {
+            "label": "Results",
+            "value": "1/1 completed; 0 failed; 0 aborted"
+          },
+          {
+            "label": "Result",
+            "value": "1/1 subagents completed\n\n### fixture — done\nDeterministic local child completed. No provider invoked."
+          }
+        ],
+        "actions": [],
+        "updatedAt": 1793636387116
+      },
+      "revision": "73e37c9c-39cf-424c-82d7-509088d658e4",
+      "binding": "d4d09a4a87ab6bfacbcbfb21bf006d65b34bc76392807984a5d1043809efeff0"
+    },
+    {
+      "card": {
+        "version": 1,
+        "id": "subagents:5218ccfe-1eb3-440d-bf74-2011709fd84d",
+        "kind": "task",
+        "title": "Background job bg-2",
+        "subtitle": "fixture",
+        "fields": [
+          {
+            "label": "Agent",
+            "value": "fixture"
+          },
+          {
+            "label": "Task",
+            "value": "Wait for cancellation from the Ovis card button"
+          },
+          {
+            "label": "State",
+            "value": "aborted"
+          },
+          {
+            "label": "Elapsed",
+            "value": "3s at update"
+          },
+          {
+            "label": "Results",
+            "value": "0/1 completed; 0 failed; 1 aborted"
+          },
+          {
+            "label": "Result",
+            "value": "0/1 subagents completed\n\n### fixture — aborted\nReason: Aborted by parent\nSession: /tmp/pi-subagents/1793636382797-1078024-avidow/session-1"
+          }
+        ],
+        "actions": [],
+        "updatedAt": 1793636387116
+      },
+      "revision": "4223b1b1-559c-4dda-a880-1db1e72c4b78",
+      "binding": "923a0aa8b080fc825bf674c25f91852c822abd5995dca3ad2a1d850d6c19ba11"
+    }
+  ],
+  "events": [
+    {
+      "type": "card",
+      "pid": 1078024,
+      "card": {
+        "version": 1,
+        "id": "subagents:04b37c1c-f0e0-4d57-8fa5-445f54d33c72",
+        "kind": "task",
+        "title": "Background job bg-1",
+        "subtitle": "fixture",
+        "fields": [
+          {
+            "label": "Agent",
+            "value": "fixture"
+          },
+          {
+            "label": "Task",
+            "value": "Complete local fixture after release file"
+          },
+          {
+            "label": "State",
+            "value": "running"
+          },
+          {
+            "label": "Elapsed",
+            "value": "0s at update"
+          }
+        ],
+        "actions": [
+          {
+            "id": "cancel",
+            "label": "Cancel job"
+          }
+        ],
+        "updatedAt": 1793636379495
+      }
+    },
+    {
+      "type": "card",
+      "pid": 1078024,
+      "card": {
+        "version": 1,
+        "id": "subagents:04b37c1c-f0e0-4d57-8fa5-445f54d33c72",
+        "kind": "task",
+        "title": "Background job bg-1",
+        "subtitle": "fixture",
+        "fields": [
+          {
+            "label": "Agent",
+            "value": "fixture"
+          },
+          {
+            "label": "Task",
+            "value": "Complete local fixture after release file"
+          },
+          {
+            "label": "State",
+            "value": "done"
+          },
+          {
+            "label": "Elapsed",
+            "value": "1s at update"
+          },
+          {
+            "label": "Results",
+            "value": "1/1 completed; 0 failed; 0 aborted"
+          },
+          {
+            "label": "Result",
+            "value": "1/1 subagents completed\n\n### fixture — done\nDeterministic local child completed. No provider invoked."
+          }
+        ],
+        "actions": [],
+        "updatedAt": 1793636380918
+      }
+    },
+    {
+      "type": "card",
+      "pid": 1078024,
+      "card": {
+        "version": 1,
+        "id": "subagents:5218ccfe-1eb3-440d-bf74-2011709fd84d",
+        "kind": "task",
+        "title": "Background job bg-2",
+        "subtitle": "fixture",
+        "fields": [
+          {
+            "label": "Agent",
+            "value": "fixture"
+          },
+          {
+            "label": "Task",
+            "value": "Wait for cancellation from the Ovis card button"
+          },
+          {
+            "label": "State",
+            "value": "running"
+          },
+          {
+            "label": "Elapsed",
+            "value": "0s at update"
+          }
+        ],
+        "actions": [
+          {
+            "id": "cancel",
+            "label": "Cancel job"
+          }
+        ],
+        "updatedAt": 1793636382796
+      }
+    },
+    {
+      "type": "card",
+      "pid": 1078024,
+      "card": {
+        "version": 1,
+        "id": "subagents:5218ccfe-1eb3-440d-bf74-2011709fd84d",
+        "kind": "task",
+        "title": "Background job bg-2",
+        "subtitle": "fixture",
+        "fields": [
+          {
+            "label": "Agent",
+            "value": "fixture"
+          },
+          {
+            "label": "Task",
+            "value": "Wait for cancellation from the Ovis card button"
+          },
+          {
+            "label": "State",
+            "value": "cancelling"
+          },
+          {
+            "label": "Elapsed",
+            "value": "3s at update"
+          }
+        ],
+        "actions": [],
+        "updatedAt": 1793636386033
+      }
+    },
+    {
+      "type": "action",
+      "action": {
+        "version": 1,
+        "cardId": "subagents:5218ccfe-1eb3-440d-bf74-2011709fd84d",
+        "actionId": "cancel",
+        "revision": "d0744a00-31ab-4d42-9d92-6cd147521e43",
+        "pid": 1078024,
+        "sessionFile": "/tmp/pi-card-b2-vtrCvl/agent/sessions/qa/2026-11-02T00-00-00-000Z_874f092a-951a-4a49-9329-f5ec4042c353.jsonl"
+      }
+    },
+    {
+      "type": "card",
+      "pid": 1078024,
+      "card": {
+        "version": 1,
+        "id": "subagents:5218ccfe-1eb3-440d-bf74-2011709fd84d",
+        "kind": "task",
+        "title": "Background job bg-2",
+        "subtitle": "fixture",
+        "fields": [
+          {
+            "label": "Agent",
+            "value": "fixture"
+          },
+          {
+            "label": "Task",
+            "value": "Wait for cancellation from the Ovis card button"
+          },
+          {
+            "label": "State",
+            "value": "aborted"
+          },
+          {
+            "label": "Elapsed",
+            "value": "3s at update"
+          },
+          {
+            "label": "Results",
+            "value": "0/1 completed; 0 failed; 1 aborted"
+          },
+          {
+            "label": "Result",
+            "value": "0/1 subagents completed\n\n### fixture — aborted\nReason: Aborted by parent\nSession: /tmp/pi-subagents/1793636382797-1078024-avidow/session-1"
+          }
+        ],
+        "actions": [],
+        "updatedAt": 1793636386035
+      }
+    },
+    {
+      "type": "card",
+      "pid": 1078024,
+      "card": {
+        "version": 1,
+        "id": "subagents:04b37c1c-f0e0-4d57-8fa5-445f54d33c72",
+        "kind": "task",
+        "title": "Background job bg-1",
+        "subtitle": "fixture",
+        "fields": [
+          {
+            "label": "Agent",
+            "value": "fixture"
+          },
+          {
+            "label": "Task",
+            "value": "Complete local fixture after release file"
+          },
+          {
+            "label": "State",
+            "value": "done"
+          },
+          {
+            "label": "Elapsed",
+            "value": "1s at update"
+          },
+          {
+            "label": "Results",
+            "value": "1/1 completed; 0 failed; 0 aborted"
+          },
+          {
+            "label": "Result",
+            "value": "1/1 subagents completed\n\n### fixture — done\nDeterministic local child completed. No provider invoked."
+          }
+        ],
+        "actions": [],
+        "updatedAt": 1793636387116
+      }
+    },
+    {
+      "type": "card",
+      "pid": 1078024,
+      "card": {
+        "version": 1,
+        "id": "subagents:5218ccfe-1eb3-440d-bf74-2011709fd84d",
+        "kind": "task",
+        "title": "Background job bg-2",
+        "subtitle": "fixture",
+        "fields": [
+          {
+            "label": "Agent",
+            "value": "fixture"
+          },
+          {
+            "label": "Task",
+            "value": "Wait for cancellation from the Ovis card button"
+          },
+          {
+            "label": "State",
+            "value": "aborted"
+          },
+          {
+            "label": "Elapsed",
+            "value": "3s at update"
+          },
+          {
+            "label": "Results",
+            "value": "0/1 completed; 0 failed; 1 aborted"
+          },
+          {
+            "label": "Result",
+            "value": "0/1 subagents completed\n\n### fixture — aborted\nReason: Aborted by parent\nSession: /tmp/pi-subagents/1793636382797-1078024-avidow/session-1"
+          }
+        ],
+        "actions": [],
+        "updatedAt": 1793636387116
+      }
+    }
+  ],
+  "staleReplayStatus": 409,
+  "fixture": "Installed Pi 1.5.0 CLI TUI; real Herdr discovery and HTTP server; locally bundled B1 bridge; actual B2 jobs with deterministic local child process, not provider-backed agents. Seed conversation and follow-up trigger suppression are QA-only."
+}

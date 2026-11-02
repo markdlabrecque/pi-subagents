@@ -1,0 +1,40 @@
+PASS: fresh 1aad421 and candidate have the same six diagnostic codes, source lines and columns.
+Earlier textual comparison to preserved baseline failed on temporary paths, inferred property ordering and union ordering; no new diagnostic sites.
+[
+  {
+    "file": "agents.ts",
+    "code": "TS18048",
+    "column": 62,
+    "source": "const maxTokens = Number.isSafeInteger(parsedMaxTokens) && parsedMaxTokens > 0 ? parsedMaxTokens : undefined;"
+  },
+  {
+    "file": "index.ts",
+    "code": "TS2322",
+    "column": 13,
+    "source": "const scope: AgentScope = params.agentScope ?? \"user\";"
+  },
+  {
+    "file": "index.ts",
+    "code": "TS2322",
+    "column": 13,
+    "source": "const specs: TaskSpec[] = single.length ? single : params.tasks?.length ? params.tasks : params.chain!;"
+  },
+  {
+    "file": "index.ts",
+    "code": "TS2322",
+    "column": 11,
+    "source": "async execute(_id, params, _signal, _onUpdate, ctx) {"
+  },
+  {
+    "file": "index.ts",
+    "code": "TS2322",
+    "column": 13,
+    "source": "const scope: AgentScope = params.agentScope ?? \"user\";"
+  },
+  {
+    "file": "index.ts",
+    "code": "TS2322",
+    "column": 11,
+    "source": "async execute(_id, params, signal, onUpdate, ctx) {"
+  }
+]

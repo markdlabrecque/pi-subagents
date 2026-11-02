@@ -208,6 +208,7 @@ export default function (pi: ExtensionAPI) {
   };
   pi.on("session_start", async (_e, ctx) => { widgetCtx = ctx; shuttingDown = false; jobCards.restore(ctx); await removeOldFailedRuns(); updateWidget(); });
   pi.on("session_tree", (_e, ctx) => {
+    jobCards.suspend();
     for (const id of backgroundJobs.keys()) cancelBackground(id);
     jobCards.restore(ctx);
   });

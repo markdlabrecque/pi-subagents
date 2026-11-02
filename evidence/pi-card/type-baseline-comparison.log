@@ -1,0 +1,2 @@
+PASS: full entrypoint diagnostics match untouched 1aad421 exactly after path/position normalization.
+Existing compiler errors: 6
