@@ -9,6 +9,8 @@ import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { discoverAgents, type AgentConfig, type AgentScope } from "./agents.ts";
 import { renderAgentGrid, type AgentCard } from "./widget-layout.ts";
+import { DashboardStore } from "./dashboard-state.ts";
+const DASHBOARD_DIR = process.env.PI_SUBAGENTS_STATE_DIR ?? path.join(getAgentDir(), "subagents");
 
 const MAX_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -175,6 +177,7 @@ export default function (pi: ExtensionAPI) {
   const closingAgents = new Set<string>();
   const closingWorkflowRequests = new Map<string, Promise<string>>();
   const backgroundJobs = new Map<string, { controller: AbortController; agent: string; task: string; startedAt: number; cancelled: boolean }>();
+  const dashboard = new DashboardStore(DASHBOARD_DIR);
   let backgroundSeq = 0; let shuttingDown = false;
   let widgetCtx: ExtensionContext | undefined;
   const updateWidget = () => {
@@ -454,18 +457,22 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  const startBackground = (params: Static<typeof Params>, ctx: ExtensionContext) => {
+  const startBackground = async (params: Static<typeof Params>, ctx: ExtensionContext) => {
     // One job covers the whole call: a parallel batch or chain is cancelled and reported as a unit.
     const specs = params.tasks?.length ? params.tasks : params.chain?.length ? params.chain : params.agent && params.task ? [{ agent: params.agent, task: params.task }] : [];
     if (!specs.length) throw new Error("background needs agent+task, tasks, or chain");
     const agent = params.tasks?.length ? `parallel: ${specs.map(s => s.agent).join(", ")}` : params.chain?.length ? `chain: ${specs.map(s => s.agent).join(" → ")}` : specs[0].agent;
     const jobId = `bg-${++backgroundSeq}`;
     const job = { controller: new AbortController(), agent, task: specs[0].task, startedAt: Date.now(), cancelled: false };
+    const dashboardId = await dashboard.start({ jobId, agent, task: job.task, startedAt: job.startedAt, cwd: ctx.cwd,
+      session: ctx.sessionManager?.getSessionId() ?? "ephemeral" });
     backgroundJobs.set(jobId, job);
+    let failed = false;
     void runSubagent({ ...params, background: undefined }, job.controller.signal, undefined, ctx).then(
-      result => result.content.map(c => c.text).join("\n"),
-      (error: any) => `Background subagent failed: ${error?.message ?? String(error)}`,
-    ).then(text => {
+      result => { failed = result.details.results.some(r => r.status !== "done"); return result.content.map(c => c.text).join("\n"); },
+      (error: any) => { failed = true; return `Background subagent failed: ${error?.message ?? String(error)}`; },
+    ).then(async text => {
+      await dashboard.finish(dashboardId, job.cancelled ? "aborted" : failed ? "failed" : "done", text);
       backgroundJobs.delete(jobId);
       if (shuttingDown) return;
       pi.sendMessage({ customType: "subagent-background-result", display: true, content: `[${jobId}] ${job.agent} ${job.cancelled ? "cancelled" : "finished"}\n\n${text}`, details: { jobId, agent: job.agent } },
