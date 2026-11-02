@@ -1,0 +1,50 @@
+[
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-pane-414055",
+      "plugin",
+      "link",
+      "/home/mark/.herdr/worktrees/pi-subagents-pane",
+      "--enabled"
+    ],
+    "exitCode": 0,
+    "stdout": "{\"id\":\"cli:plugin\",\"result\":{\"plugin\":{\"actions\":[{\"command\":[\"herdr\",\"plugin\",\"pane\",\"open\",\"--plugin\",\"markdlabrecque.pi-subagents\",\"--entrypoint\",\"subagents\",\"--focus\"],\"contexts\":[\"workspace\"],\"id\":\"subagents\",\"platforms\":[\"linux\",\"macos\"],\"title\":\"Open subagent dashboard\"}],\"description\":\"Background pi subagents: running jobs, results and cancellation\",\"enabled\":true,\"manifest_path\":\"/home/mark/.herdr/worktrees/pi-subagents-pane/herdr-plugin.toml\",\"min_herdr_version\":\"0.9.0\",\"name\":\"Pi subagents\",\"panes\":[{\"command\":[\"node\",\"dashboard.ts\"],\"id\":\"subagents\",\"placement\":\"tab\",\"platforms\":[\"linux\",\"macos\"],\"title\":\"Pi subagents\"}],\"platforms\":[\"linux\",\"macos\"],\"plugin_id\":\"markdlabrecque.pi-subagents\",\"plugin_root\":\"/home/mark/.herdr/worktrees/pi-subagents-pane\",\"source\":{\"kind\":\"local\"},\"version\":\"0.1.0\"},\"type\":\"plugin_linked\"}}\n",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-pane-414055",
+      "plugin",
+      "pane",
+      "open",
+      "--plugin",
+      "markdlabrecque.pi-subagents",
+      "--entrypoint",
+      "subagents",
+      "--workspace",
+      "w2",
+      "--env",
+      "PI_SUBAGENTS_STATE_DIR=/tmp/pi-pane-browser-TLSXiR/subagents",
+      "--focus"
+    ],
+    "exitCode": 0,
+    "stdout": "{\"id\":\"cli:plugin\",\"result\":{\"plugin_pane\":{\"entrypoint\":\"subagents\",\"pane\":{\"agent_status\":\"unknown\",\"cwd\":\"/home/mark/.herdr/worktrees/pi-subagents-pane\",\"focused\":true,\"foreground_cwd\":\"/home/mark/.herdr/worktrees/pi-subagents-pane\",\"label\":\"Pi subagents\",\"pane_id\":\"w2:p2\",\"revision\":0,\"scroll\":{\"max_offset_from_bottom\":0,\"offset_from_bottom\":0,\"viewport_rows\":40},\"tab_id\":\"w2:t2\",\"terminal_id\":\"term_65f4d06521ba53\",\"workspace_id\":\"w2\"},\"plugin_id\":\"markdlabrecque.pi-subagents\"},\"type\":\"plugin_pane_opened\"}}\n",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "herdr",
+      "--session",
+      "pi-pane-414055",
+      "server",
+      "stop"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  }
+]

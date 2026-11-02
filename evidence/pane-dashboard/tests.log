@@ -1,0 +1,48 @@
+✔ cancel is routed only to its owner and consumed exactly once (8.504117ms)
+✔ cancel rejects traversal, unknown jobs, dead or stale owners (1.944619ms)
+✔ malformed and symlink requests are discarded without touching targets (1.379589ms)
+✔ completed jobs clean pending cancellation and heartbeat refreshes live rows (6.500317ms)
+✔ independent processes merge state without lost jobs (77.350413ms)
+✔ invalid state is reported and never overwritten (1.324736ms)
+✔ invalid cancellation payloads do not abort a job or stop its heartbeat (9.101458ms)
+✔ concurrent session writers preserve each other's jobs and cannot finish foreign rows (16.905953ms)
+✔ a spawned background child persists then renders running and ended state (365.369021ms)
+✔ dashboard file cancellation aborts a live child and shutdown settles only its own session (1017.857985ms)
+✔ narrow rendering wraps task text and strips terminal controls (0.219091ms)
+✔ child edit permits formerly preexisting files (6.602239ms)
+✔ child edit permits formerly stage-one files (0.972855ms)
+✔ child write permits formerly preexisting files (0.823656ms)
+✔ child write permits formerly stage-one files (0.751881ms)
+✔ child shell modifications are not restored or reported as lock failures (2.69665ms)
+✔ child permits multiple bash calls in one turn without coordination files (1.173903ms)
+✔ nested delegation remains blocked without ownership coordination (0.629962ms)
+✔ terminal API remains present and workflow API is additive (0.1866ms)
+✔ active agents use a responsive horizontal boxed-card widget (0.118903ms)
+✔ workflow owner and session handles are stable (0.103715ms)
+✔ max-token resolution honors per-call, resumed, and profile precedence (0.080612ms)
+✔ profile maxTokens accepts only positive integers (4.095685ms)
+✔ provider discovery includes live user profiles in user and both scopes (1.219769ms)
+✔ file profiles retain user and project precedence over provider profiles (1.41716ms)
+✔ project-only discovery never invokes user providers (1.091308ms)
+✔ provider discovery isolates failures and rejects malformed entries (1.59852ms)
+✔ child max-token override clamps runtime models and terminal calls stay unchanged without a limit (0.131727ms)
+✔ cleanup and failure retention are explicit (0.190378ms)
+✔ agent widget has no development-workflow telemetry (0.036338ms)
+✔ other extensions offer profiles through the global provider map (1.354121ms)
+✔ exceptional workflow timing distinguishes pre-persist and resumed attempts (0.286939ms)
+✔ workflow setup failures retain their original error (2.426593ms)
+✔ background runs return at once and deliver the outcome as a follow-up turn (12.37955ms)
+✔ parallel and chain calls run as one background job each; cancel needs a live job (12.581278ms)
+✔ /subagents cancel reports unknown jobs and an empty queue (0.317936ms)
+✔ stub dispatch retains workflow exclusion and metadata without automatic commits (320.055985ms)
+✔ extensions load in Pi (356.499348ms)
+✔ serial authorized stages preserve red baseline, same-file changes and squash (391.042076ms)
+✔ 1.0 documents breaking removal and caller-managed stage migration (1.2152ms)
+ℹ tests 40
+ℹ suites 0
+ℹ pass 40
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 6833.419544

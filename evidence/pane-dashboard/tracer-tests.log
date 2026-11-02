@@ -1,0 +1,40 @@
+✔ concurrent session writers preserve each other's jobs and cannot finish foreign rows (16.23834ms)
+✔ a spawned background child persists then renders running and ended state (363.358872ms)
+✔ narrow rendering wraps task text and strips terminal controls (0.210204ms)
+✔ child edit permits formerly preexisting files (3.958849ms)
+✔ child edit permits formerly stage-one files (0.998544ms)
+✔ child write permits formerly preexisting files (1.068465ms)
+✔ child write permits formerly stage-one files (0.800652ms)
+✔ child shell modifications are not restored or reported as lock failures (2.427295ms)
+✔ child permits multiple bash calls in one turn without coordination files (3.244398ms)
+✔ nested delegation remains blocked without ownership coordination (0.660119ms)
+✔ terminal API remains present and workflow API is additive (0.193383ms)
+✔ active agents use a responsive horizontal boxed-card widget (0.116128ms)
+✔ workflow owner and session handles are stable (0.129373ms)
+✔ max-token resolution honors per-call, resumed, and profile precedence (0.096231ms)
+✔ profile maxTokens accepts only positive integers (3.953679ms)
+✔ provider discovery includes live user profiles in user and both scopes (1.201214ms)
+✔ file profiles retain user and project precedence over provider profiles (1.482952ms)
+✔ project-only discovery never invokes user providers (1.01279ms)
+✔ provider discovery isolates failures and rejects malformed entries (1.615581ms)
+✔ child max-token override clamps runtime models and terminal calls stay unchanged without a limit (0.133901ms)
+✔ cleanup and failure retention are explicit (0.187261ms)
+✔ agent widget has no development-workflow telemetry (0.0373ms)
+✔ other extensions offer profiles through the global provider map (1.499314ms)
+✔ exceptional workflow timing distinguishes pre-persist and resumed attempts (0.310953ms)
+✔ workflow setup failures retain their original error (2.378683ms)
+✔ background runs return at once and deliver the outcome as a follow-up turn (12.239816ms)
+✔ parallel and chain calls run as one background job each; cancel needs a live job (13.142551ms)
+✔ /subagents cancel reports unknown jobs and an empty queue (0.344827ms)
+✔ stub dispatch retains workflow exclusion and metadata without automatic commits (320.595581ms)
+✔ extensions load in Pi (357.062478ms)
+✔ serial authorized stages preserve red baseline, same-file changes and squash (369.446054ms)
+✔ 1.0 documents breaking removal and caller-managed stage migration (1.256948ms)
+ℹ tests 32
+ℹ suites 0
+ℹ pass 32
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5822.483075

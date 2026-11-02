@@ -1,0 +1,82 @@
+{
+  "root": "/tmp/pi-pane-browser-TLSXiR",
+  "ovis": "/tmp/pi-pane-qa-XBv0W8/ovis",
+  "revision": "fb9a1fef9842b23379cb873f4d35b37394a99181",
+  "paneId": "w2:p2",
+  "port": 36753,
+  "browser": "156.0.8078.47",
+  "browserErrors": [],
+  "jobs": {
+    "version": 1,
+    "jobs": [
+      {
+        "jobId": "bg-1",
+        "agent": "reviewer",
+        "task": "Review background job lifecycle and cancellation",
+        "startedAt": 1793634283697,
+        "cwd": "/tmp/pi-pane-browser-TLSXiR/project",
+        "session": "pane-dashboard-qa",
+        "id": "415d6cbb-0190-440b-8b09-77b7330bf588-bg-1",
+        "owner": "415d6cbb-0190-440b-8b09-77b7330bf588",
+        "pid": 414194,
+        "status": "done",
+        "updatedAt": 1793634283821,
+        "detail": "1/1 subagents completed\n\n### reviewer — done\nLocal child fixture complete. No model invoked.",
+        "endedAt": 1793634283821
+      },
+      {
+        "jobId": "bg-2",
+        "agent": "implementor",
+        "task": "Persist job state and build the Herdr pane dashboard",
+        "startedAt": 1793634283703,
+        "cwd": "/tmp/pi-pane-browser-TLSXiR/project",
+        "session": "pane-dashboard-qa",
+        "id": "415d6cbb-0190-440b-8b09-77b7330bf588-bg-2",
+        "owner": "415d6cbb-0190-440b-8b09-77b7330bf588",
+        "pid": 414194,
+        "status": "aborted",
+        "updatedAt": 1793634287706,
+        "detail": "0/1 subagents completed\n\n### implementor — aborted\nReason: Aborted by parent\nSession: /tmp/pi-subagents/1793634283706-414194-ds3eud/session-1",
+        "endedAt": 1793634287706
+      }
+    ]
+  },
+  "commands": [
+    {
+      "command": [
+        "herdr",
+        "--session",
+        "pi-pane-414055",
+        "plugin",
+        "link",
+        "/home/mark/.herdr/worktrees/pi-subagents-pane",
+        "--enabled"
+      ],
+      "exitCode": 0,
+      "stdout": "{\"id\":\"cli:plugin\",\"result\":{\"plugin\":{\"actions\":[{\"command\":[\"herdr\",\"plugin\",\"pane\",\"open\",\"--plugin\",\"markdlabrecque.pi-subagents\",\"--entrypoint\",\"subagents\",\"--focus\"],\"contexts\":[\"workspace\"],\"id\":\"subagents\",\"platforms\":[\"linux\",\"macos\"],\"title\":\"Open subagent dashboard\"}],\"description\":\"Background pi subagents: running jobs, results and cancellation\",\"enabled\":true,\"manifest_path\":\"/home/mark/.herdr/worktrees/pi-subagents-pane/herdr-plugin.toml\",\"min_herdr_version\":\"0.9.0\",\"name\":\"Pi subagents\",\"panes\":[{\"command\":[\"node\",\"dashboard.ts\"],\"id\":\"subagents\",\"placement\":\"tab\",\"platforms\":[\"linux\",\"macos\"],\"title\":\"Pi subagents\"}],\"platforms\":[\"linux\",\"macos\"],\"plugin_id\":\"markdlabrecque.pi-subagents\",\"plugin_root\":\"/home/mark/.herdr/worktrees/pi-subagents-pane\",\"source\":{\"kind\":\"local\"},\"version\":\"0.1.0\"},\"type\":\"plugin_linked\"}}\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "herdr",
+        "--session",
+        "pi-pane-414055",
+        "plugin",
+        "pane",
+        "open",
+        "--plugin",
+        "markdlabrecque.pi-subagents",
+        "--entrypoint",
+        "subagents",
+        "--workspace",
+        "w2",
+        "--env",
+        "PI_SUBAGENTS_STATE_DIR=/tmp/pi-pane-browser-TLSXiR/subagents",
+        "--focus"
+      ],
+      "exitCode": 0,
+      "stdout": "{\"id\":\"cli:plugin\",\"result\":{\"plugin_pane\":{\"entrypoint\":\"subagents\",\"pane\":{\"agent_status\":\"unknown\",\"cwd\":\"/home/mark/.herdr/worktrees/pi-subagents-pane\",\"focused\":true,\"foreground_cwd\":\"/home/mark/.herdr/worktrees/pi-subagents-pane\",\"label\":\"Pi subagents\",\"pane_id\":\"w2:p2\",\"revision\":0,\"scroll\":{\"max_offset_from_bottom\":0,\"offset_from_bottom\":0,\"viewport_rows\":40},\"tab_id\":\"w2:t2\",\"terminal_id\":\"term_65f4d06521ba53\",\"workspace_id\":\"w2\"},\"plugin_id\":\"markdlabrecque.pi-subagents\"},\"type\":\"plugin_pane_opened\"}}\n",
+      "stderr": ""
+    }
+  ]
+}
