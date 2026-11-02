@@ -17,7 +17,7 @@ const jiti = require("jiti")(import.meta.url, { moduleCache: false, alias: {
 await mkdir(path.join(temp, ".pi/agents"), { recursive: true });
 for (const agent of ["implementor", "reviewer"]) await writeFile(path.join(temp, ".pi/agents", `${agent}.md`), `---\nname: ${agent}\ndescription: local dashboard fixture\n---\nFixture only.\n`);
 const child = path.join(temp, "child.cjs");
-await writeFile(child, `if (process.argv.at(-1).includes('Review')) setTimeout(() => console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'39 focused checks passed. No files changed.'}],stopReason:'stop'}})), 100); else setInterval(() => {}, 1000);`);
+await writeFile(child, `if (process.argv.at(-1).includes('Review')) setTimeout(() => console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Local child fixture complete. No model invoked.'}],stopReason:'stop'}})), 100); else setInterval(() => {}, 1000);`);
 process.argv[1] = child;
 const tools = new Map(), hooks = new Map(), messages = [];
 (await jiti.import(path.join(root, "index.ts"))).default({

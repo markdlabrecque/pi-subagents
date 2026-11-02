@@ -92,8 +92,8 @@ export class DashboardStore {
         const info = await handle.stat();
         if (!info.isFile() || info.size > 512) continue;
         const request = JSON.parse(await handle.readFile("utf8"));
-        const age = Date.now() - request.requestedAt;
-        if (request.owner === this.owner && Number.isFinite(request.requestedAt) && age >= 0 && age < 15_000) cancelled.push(id);
+        const age = Date.now() - request?.requestedAt;
+        if (request?.owner === this.owner && Number.isFinite(request.requestedAt) && age >= 0 && age < 15_000) cancelled.push(id);
       } catch (error: any) {
         if (!["ENOENT", "ELOOP"].includes(error.code) && !(error instanceof SyntaxError)) throw error;
       } finally {
