@@ -1,6 +1,6 @@
 # Subagent extension
 
-Delegates bounded tasks to isolated Pi workers, either headless or in interactive Herdr or Herdr Core terminals. Ordinary calls use a built-in general-purpose agent and need no profile files. Children inherit the parent's model and thinking level and use normal Pi context-file discovery, extensions and compaction. Calls can override model, thinking, timeout and output limit. Every task must supply an explicit, non-blank `cwd`, including workflow resumes and each entry in `tasks` or `chain`; there is no fallback to the parent's directory. The child's project settings (including `defaultTools`) load from that directory. Management calls such as `list`, `cancel`, `closeAgent` and `closeWorkflow` do not require `cwd`.
+Delegates bounded tasks to isolated Pi subprocesses. Ordinary calls use a built-in general-purpose agent and need no profile files. Children inherit the parent's model and thinking level and use normal Pi context-file discovery, extensions and compaction. Calls can override model, thinking, timeout and output limit. Every task must supply an explicit, non-blank `cwd`, including workflow resumes and each entry in `tasks` or `chain`; there is no fallback to the parent's directory. The child's project settings (including `defaultTools`) load from that directory. Management calls such as `list`, `cancel`, `closeAgent` and `closeWorkflow` do not require `cwd`.
 
 ## Usage
 
@@ -25,33 +25,6 @@ The parent model calls `subagent` in one of these modes:
 { action: "closeWorkflow", workflowId: "workflow-123" }
 ```
 
-### Choose a transport
-
-With no configuration, workers run headless as before. To default to one interactive Herdr terminal per worker without moving focus, put the following in `subagents.json` in Pi's agent directory (`getAgentDir()`, normally `~/.pi/agent`):
-
-```json
-{"defaultTransport":"herdr-tab"}
-```
-
-A top-level `transport: "headless"` or `transport: "herdr-tab"` overrides a valid default for the whole call, including `tasks` and `chain`. No project file sets the transport. An invalid or unreadable config blocks dispatch, including explicit overrides, but not listing, cancelling, or closing existing work.
-
-```ts
-{ transport: "herdr-tab", task: "Review the parser diff", cwd: "/path/to/repo", readOnly: true }
-```
-
-`herdr-tab` chooses the backend from the current Pi process's inherited terminal context, not from which binaries happen to be installed:
-
-- **Herdr Core** (`HC_TERMINAL_ID`): targets the parent terminal's Core instance using `HC_TERMINAL_SOCKET` when available and starts an interactive Pi child in a new unfocused tab. For an Ovis-created tab, the extension sets and verifies the worker's Core labels directly. For other terminals, it uses the local Herdr App layout if available. If there is no App window, it uses Core labels instead: the child joins the parent's workspace if it has a space ID, or gets a new workspace if the parent is unplaced (for example, under Ovis's **Other terminals**). Uses `hc` (tested with 0.1.21) and optionally `herdr-app` (tested with 0.1.16); override paths with `HC_BIN_PATH` and `HERDR_APP_BIN_PATH` if needed.
-- **Legacy Herdr** (`HERDR_PANE_ID`): verifies the parent pane's workspace, creates an unfocused tab there, and starts interactive Pi. Uses `herdr` (0.9.5); set `HERDR_BIN_PATH` if needed.
-
-If neither marker is set, both are set, or the selected backend is unavailable, the call fails rather than trying another backend or falling back to headless. Both backends are local and require `pi` on the terminal server's `PATH`. The server supplies the child's ordinary environment and credentials; the extension passes only explicit child, agent-dir, workflow, and bridge settings, not the current process's full environment.
-
-Both transports return results through `subagent`. After the terminal backend accepts a prompt, Pi must acknowledge `agent_start` within eight seconds. Results come from structured Pi events, not terminal output. A settled worker exits, leaving the legacy shell or the finished Core terminal available for inspection. Only the exact transcript reported by a successful settled Pi exit is saved. A cancelled or failed run leaves the prior transcript and its saved pointer unchanged, including when `freshSession` was requested.
-
-On cancellation or startup failure, the extension verifies the owned terminal, asks a running Pi to stop with Escape, and waits briefly for the bridge to record the exit. If necessary, it verifies the terminal again before closing the legacy pane or killing the Core terminal. A timed-out legacy tab creation can leave an empty shell but does not start Pi. A Core launch without a verified address can leave a named terminal, but the extension does not submit a task to it. If a launch was attempted but stop is unconfirmed, the workflow retains its recovery record and bridge directory across reloads. That role cannot run again (even headless or with `freshSession`), and `closeAgent` and `closeWorkflow` refuse to remove it until stop is proved. A close or kill acknowledgement, missing terminal, or unavailable socket is not exit proof; recovery never closes a saved terminal or pane ID.
-
-To recover, identify the original worker by the unique tab label or terminal name in the error and quit that Pi gracefully so its bridge can record the exit, then retry the close or run. If no exit record can be produced (for example, after a hard kill), a verified reboot of the same Linux host also clears the lock. If neither proof is available, the role stays locked. Terminal jobs have no persistent workflow lock; if their cleanup is unconfirmed, verify the named worker has stopped before dispatching another writer in that worktree.
-
 ### Read-only reviewers
 
 Set `readOnly: true` on either transport to allow only `read`, `grep`, `find`, and `ls`, intersected with any named profile allowlist. A profile with no matching tools gets no tools. The extension blocks other tool calls and disables extension discovery, MCP, skills, and prompt templates, loading only its own child helpers. This prevents model-invoked shell, file, and hosting writes; it is not an OS sandbox. Models that require a user extension may be unavailable in this mode.
@@ -71,7 +44,46 @@ You can also manage them yourself without asking the agent: `/subagents` lists r
 
 Background runs need a long-lived session (interactive or RPC). In print mode (`-p`) Pi exits when the parent finishes its turn, which kills the child. Ending the session cancels all background jobs. The main agent's own edits are not covered by the file guard, so a background child and the parent can touch the same file.
 
-Parallel mode is used only when the parent explicitly supplies `tasks`. Limits are 8 tasks, 4 concurrent tasks, 30 minutes per child, and 50 KB of model-visible output per child.
+### Choose a transport
+
+Set the execution model in `subagents.json` inside Pi's agent directory (`getAgentDir()`, normally `~/.pi/agent/`; respects `PI_CODING_AGENT_DIR` / `--agent-dir`):
+
+```json
+{ "executionModel": "herdr" }
+```
+
+| `executionModel` | Behavior |
+| --- | --- |
+| `headless` | Default. Run a JSON-mode Pi child process without a visible worker tab, even inside Herdr. |
+| `herdr` | Run in a temporary tab using the inherited Herdr caller context. Requires a local absolute `HERDR_SOCKET_PATH` and a non-blank `HERDR_PANE_ID` or `HERDR_WORKSPACE_ID` on a non-Windows host. Missing context warns and falls back to headless. |
+| `orca` | Accepted and reserved for a follow-up implementation. Currently warns and falls back to headless. |
+
+**Backend scope:** `herdr-core` is explicitly excluded, not a supported or reserved backend. `executionModel: "herdr-core"` is invalid and warns before falling back to headless; per-call `transport: "herdr-core"` is rejected by the tool schema. `HC_TERMINAL_ID` and other `HC_*` variables do not participate in backend selection. Only `orca` is reserved for a follow-up backend implementation.
+
+A missing file or absent selection defaults to headless without a warning. Invalid values, a non-object JSON config, malformed JSON, or unreadable configuration warn and fall back to headless rather than blocking dispatch. Warnings appear as UI notifications when available, otherwise on stderr. Configuration is read once per dispatch (for the whole batch or chain), so edits apply to the next dispatch; management calls do not read it.
+
+The optional per-call `transport` overrides the file for every worker in that call, including `tasks`, `chain`, background jobs and workflow resumes:
+
+```ts
+{ task: "Review ...", cwd: "/path/to/repo", transport: "headless" }
+{ task: "Implement ...", cwd: "/path/to/repo", transport: "herdr" }
+```
+
+It accepts `headless`, `herdr`, `orca`, and deprecated `herdr-tab`. An explicit override ignores the config file, even if that file is invalid or unreadable. There is no per-task override within a batch.
+
+**Migration:** `defaultTransport: "headless"` remains supported but deprecated. `defaultTransport: "herdr-tab"` remains a deprecated **auto-detect alias**: use Herdr when its required context is present; otherwise warn and use headless. Per-call `transport: "herdr-tab"` has the same meaning and emits a deprecation warning. This alias only selects between `herdr` and `headless`; it never selects Herdr Core. Replace these with explicit `executionModel` / `transport` values. Precedence is **per-call `transport` > `executionModel` > legacy `defaultTransport` > headless**. If `executionModel` is present but invalid, it warns and uses headless rather than consulting the legacy key. Unconfigured sessions no longer automatically open Herdr tabs; opt in with `executionModel: "herdr"`.
+
+### Watching workers in Herdr
+
+With `herdr` selected, **Herdr TUI 0.9.5** (local Unix socket, protocol 22) gives each worker a fresh tab in the caller's workspace, at the task's `cwd`, without stealing focus. This includes parallel workers, individual chain steps, background jobs, and resumed workflow roles.
+
+The tab streams assistant text as it is generated, even when the worker does not use tools. It also shows tool names and diagnostics. It is for observation only: steer or cancel work from the parent Pi session, not from the worker tab. Pi closes only the tab it created and reports the result in the parent. Closing a worker tab yourself interrupts the worker. After an ambiguous launch, Pi checks for the exact owned tab for up to four seconds and never starts a second copy headlessly. A tab created after that window may need manual cleanup; cleanup warnings are separate from the worker outcome. Herdr Desktop/Core is not supported. Fallback happens only when the required context is absent, before launch. Once Herdr is selected, socket, allocation or worker errors fail the dispatch rather than retrying headlessly, preventing duplicate execution.
+
+If the result channel drops after launch, Pi waits up to seven seconds for evidence that the worker exited. A closed tab is not proof of exit. If Pi cannot confirm termination, the workflow role remains unavailable and its saved session is left intact: neither redispatch (including `freshSession`) nor workflow cleanup can clear that guard. Verify the worker is stopped before recovering the role manually.
+
+Workflow recovery records from the earlier interactive Herdr/Core transport remain protected after migration: neither redispatch (including headless and `freshSession`) nor workflow cleanup can discard an unconfirmed worker. Quit the original Pi gracefully so its bridge records exit, or verify a reboot of the same Linux host, then retry. Recovery only reads saved proof; it never closes a persisted terminal or pane ID. The interactive/Core launcher is not used by the new execution models.
+
+Parallel mode is used only when the parent explicitly supplies `tasks`. Limits are 8 tasks, 4 concurrent tasks, and 30 minutes per child. Each child's model-visible reason, diagnostics, and output share a 50 KB budget.
 
 ## Managed workflows: named profiles
 
@@ -126,7 +138,7 @@ Providers are called on every discovery, so edits to their sources apply to the 
 - Each child gets its own persisted session directory while running.
 - Successful terminal run directories and sessions are deleted after all tasks finish.
 - Failed run directories remain under the system temporary directory for 24 hours, and their paths are returned to the parent.
-- `closeWorkflow` is the single cleanup action used by the `subagent` tool. Concurrent requests share one in-flight close. It aborts running children (including runs still preparing their first metadata write), waits for their exits, removes successful sessions and metadata, and retains only failed diagnostics for a fresh 24-hour window. Cleanup errors leave workflow metadata intact for recovery or retry. Headless cancellation propagates SIGTERM and then SIGKILL after five seconds. Herdr cancellation uses the owned terminal cleanup described above. Neither silently deletes the last resumable workflow transcript.
+- `closeWorkflow` is the single cleanup action used by the `subagent` tool. Concurrent requests share one in-flight close. It aborts running children (including runs still preparing their first metadata write), waits for their exits, removes successful sessions and metadata, and retains only failed diagnostics for a fresh 24-hour window. Cleanup errors leave workflow metadata intact for recovery or retry. Parent cancellation propagates SIGTERM and then SIGKILL after five seconds without silently deleting resumable workflow state.
 - `closeAgent` likewise waits for a running child, clears its active-widget entry, removes successful sessions, and retains aborted/failed agent diagnostics for 24 hours.
 - A workflow agent rejects a concurrent run for the same stable `(workflowId, agentId)`. Workflow metadata updates are serialized across agents in the same workflow. This does not serialize their file changes.
 - Chains stop at the first failed child.
@@ -151,6 +163,22 @@ Read-only reviewers never commit. Repairs commit their fixes and report the new 
 Keep intermediate commits through review. Compare the original test baseline, the test-stage changes and each implementation/repair stage diff so acceptance tests cannot be quietly weakened. After repairs or rebases, rerun the tests and bind review to the actual resulting SHA, not a superseded revision. Squash only the final PR after review, preserving intended changes and the recorded stage handoffs.
 
 Workflow `list` details report cumulative active run time separately from persistent idle/waiting time, so between-dispatch waiting is never charged as active execution.
+
+## Tests
+
+Use Node.js 22.18+ (native TypeScript type stripping) and an installed Pi runtime:
+
+```sh
+node --test tests/*.test.mjs
+```
+
+The lifecycle suite discovers Pi in `~/.local/lib/node_modules` or the global npm prefix. For another installation layout, set `PI_TEST_AGENT_ROOT` to the `@earendil-works/pi-coding-agent` package directory:
+
+```sh
+PI_TEST_AGENT_ROOT=/path/to/node_modules/@earendil-works/pi-coding-agent node --test tests/*.test.mjs
+```
+
+Config resolution is unit-tested with injected file reads, plus a temporary-file loader check. Dispatch tests reuse the local socket/child fixtures; they do not contact a live terminal server or model provider.
 
 ## UI
 

@@ -10,8 +10,10 @@ import { Type, type Static } from "typebox";
 import { discoverAgents, type AgentConfig, type AgentScope } from "./agents.ts";
 import { renderAgentGrid, type AgentCard } from "./widget-layout.ts";
 import { createAgentActivity } from "./activity.ts";
-import { HERDR_DELEGATION_TOOLS, READ_ONLY_TOOLS } from "./child-guard.ts";
-import { herdrStopProved, runHerdrWorker, type HerdrRecovery } from "./herdr-transport.ts";
+import { HerdrDispatch, type WorkerInvocation, type WorkerOutput } from "./herdr-transport.ts";
+import { loadExecutionModel, TRANSPORTS } from "./execution-model.ts";
+import { workerStop } from "./worker-stop.mjs";
+import { READ_ONLY_TOOLS } from "./child-guard.ts";
 
 const MAX_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -23,6 +25,8 @@ const MAX_TOKENS_OVERRIDE = path.join(import.meta.dirname, "max-tokens-override.
 const RUN_ROOT = path.join(os.tmpdir(), "pi-subagents");
 const WORKFLOW_ROOT = path.join(getAgentDir(), "runtime", "subagent-workflows");
 const workflowMutations = new Map<string, Promise<void>>();
+// If workflow metadata cannot be written, preserve the safety guard in this process.
+const unpersistedStops = new Set<string>();
 async function mutateWorkflow<T>(workflowId: string, operation: () => Promise<T>): Promise<T> {
   const prior = workflowMutations.get(workflowId) ?? Promise.resolve();
   let release!: () => void;
@@ -74,27 +78,39 @@ interface ActiveTask extends TaskSpec {
   id: string; status: Status; startedAt?: number; currentTool?: string; currentToolStartedAt?: number; modelUsed?: string; thinkingUsed?: ThinkingLevel;
   maxTokens?: number; contextTokens: number; output?: string; reason?: string; sessionDir?: string;
 }
-interface RunResult extends ActiveTask { exitCode: number; usage: { input: number; output: number; cost: number; turns: number }; }
+interface RunResult extends ActiveTask { exitCode: number; usage: { input: number; output: number; cost: number; turns: number }; cleanupWarning?: string; diagnostics?: string; }
 interface Details { mode: "single" | "parallel" | "chain" | "workflow" | "management"; results: RunResult[]; workflows?: WorkflowRecord[]; jobId?: string; }
 interface WorkflowAgentRecord {
   workflowId: string; agentId: string; profile: string; builtin?: true; sessionDir: string; sessionFile?: string;
   status: Status; model?: string; thinking: ThinkingLevel; maxTokens?: number; cwd: string; createdAt: string; updatedAt: string;
-  ownerId: string; lastTask?: string; lastResult?: string; reason?: string; herdrRecovery?: HerdrRecovery;
+  ownerId: string; lastTask?: string; lastResult?: string; reason?: string; terminationUnconfirmed?: true;
+  /** Compatibility with interactive workers launched before the execution-model migration. */
+  herdrRecovery?: { dir: string; name: string; localBoot?: { machine: string; boot: string } };
   /** Cumulative child execution only; idle time between workflow dispatches is separate. */
   activeRunMs?: number; idleWaitingMs?: number; lastEndedAt?: string;
 }
 interface WorkflowRecord { workflowId: string; runDir: string; agents: Record<string, WorkflowAgentRecord>; createdAt: string; updatedAt: string; }
 const safeId = (value: string) => value.replace(/[^a-zA-Z0-9._-]/g, "_");
+const unconfirmedStop = (ownerId: string, record?: WorkflowAgentRecord) => unpersistedStops.has(ownerId) || record?.terminationUnconfirmed;
+const STOP_UNCONFIRMED = "Previous Herdr worker termination could not be confirmed";
+async function requireStopped(ownerId: string, record?: WorkflowAgentRecord) {
+  if (unconfirmedStop(ownerId, record)) throw new Error(`${STOP_UNCONFIRMED}; workflow role is unavailable (${ownerId})`);
+  const proof = record?.herdrRecovery;
+  if (!proof) return;
+  // Observe old bridge proofs only; never operate on persisted terminal IDs.
+  const exit = await fs.promises.readFile(path.join(proof.dir, "exit.json"), "utf8")
+    .then(text => JSON.parse(text), () => undefined).catch(() => undefined);
+  if (Number.isSafeInteger(exit?.code) && exit.code >= 0 && typeof exit.settled === "boolean" && typeof exit.aborted === "boolean") return;
+  if (proof.localBoot) {
+    const [machine, boot] = await Promise.all(["/etc/machine-id", "/proc/sys/kernel/random/boot_id"].map(file =>
+      fs.promises.readFile(file, "utf8").then(text => text.trim(), () => "")));
+    if (/^[a-f0-9]{32}$/.test(machine) && /^[a-f0-9-]{36}$/.test(boot) &&
+      crypto.createHash("sha256").update(`pi-subagents:${machine}`).digest("hex") === proof.localBoot.machine && boot !== proof.localBoot.boot) return;
+  }
+  throw new Error(`Herdr stop unconfirmed for ${ownerId}: ${proof.name}. Quit the original worker gracefully so its bridge records exit, then retry. No stale terminal or pane ID will be closed automatically.`);
+}
 const workflowDir = (workflowId: string) => path.join(WORKFLOW_ROOT, safeId(workflowId));
 const workflowRecordPath = (workflowId: string) => path.join(workflowDir(workflowId), "workflow.json");
-async function requireHerdrStopped(agent: WorkflowAgentRecord | undefined): Promise<void> {
-  const proof = agent?.herdrRecovery;
-  if (proof && !await herdrStopProved(proof)) {
-    const target = proof.backend === "core" ? `terminal ${proof.name}` : `pane ${proof.paneId} (${proof.name})`;
-    throw new Error(`Herdr stop unconfirmed for ${agent.workflowId}/${agent.agentId}: ${target}. Verify the named worker and quit its Pi session gracefully, then retry. No stale terminal or pane ID will be closed automatically.`);
-  }
-}
-const discardHerdrProof = (proof: HerdrRecovery | undefined) => proof ? fs.promises.rm(proof.dir, { recursive: true, force: true }).catch(() => {}) : undefined;
 async function readWorkflow(workflowId: string): Promise<WorkflowRecord | undefined> {
   try { return JSON.parse(await fs.promises.readFile(workflowRecordPath(workflowId), "utf8")); }
   catch (error: any) { if (error.code === "ENOENT") return undefined; throw error; }
@@ -109,34 +125,6 @@ async function listWorkflows(workflowId?: string): Promise<WorkflowRecord[]> {
   await fs.promises.mkdir(WORKFLOW_ROOT, { recursive: true });
   const records = await Promise.all((await fs.promises.readdir(WORKFLOW_ROOT)).map(readWorkflow));
   return records.filter((r): r is WorkflowRecord => Boolean(r));
-}
-
-const TRANSPORTS = ["headless", "herdr-tab"] as const;
-type Transport = (typeof TRANSPORTS)[number];
-async function resolveTransport(override: Transport | undefined, agentDir: string): Promise<Transport> {
-  const file = path.join(agentDir, "subagents.json");
-  let transport: Transport = "headless";
-  try {
-    const raw = await fs.promises.readFile(file, "utf8").catch(async error => {
-      if (error.code !== "ENOENT") throw error;
-      // A broken symlink is a present but unreadable config, not a missing config.
-      const entry = await fs.promises.lstat(file).catch(statError => {
-        if (statError.code !== "ENOENT") throw statError;
-      });
-      if (entry) throw error;
-    });
-    if (raw !== undefined) {
-      const config = JSON.parse(raw);
-      if (!config || typeof config !== "object" || Object.keys(config).length !== 1 || !TRANSPORTS.includes(config.defaultTransport)) {
-        throw new Error('expected {"defaultTransport":"headless"|"herdr-tab"}');
-      }
-      transport = config.defaultTransport;
-    }
-  } catch (error) {
-    throw new Error(`Invalid subagent transport config at ${file}: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  if (override !== undefined && !TRANSPORTS.includes(override)) throw new Error("Invalid subagent transport override");
-  return override ?? transport;
 }
 
 const legacyAgent = Type.Optional(Type.String({ description: "Deprecated: omit agent unless PI_SUBAGENT_PROFILES=1" }));
@@ -161,7 +149,7 @@ const paramsSchema = (profiles: boolean) => Type.Object({
   model: Type.Optional(Type.String({ description: "Optional model override for single mode" })),
   thinking: Type.Optional(Type.Enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, { type: "string", description: "Optional thinking-level override for single mode" })),
   maxTokens: Type.Optional(Type.Integer({ minimum: 1, description: "Optional maximum output tokens override" })),
-  transport: Type.Optional(Type.Enum(TRANSPORTS, { type: "string", description: "Execution transport for all workers in this call; overrides the trusted user default" })),
+  transport: Type.Optional(Type.Enum(TRANSPORTS, { type: "string", description: "Execution model for all workers in this call; overrides subagents.json executionModel. headless (default), herdr, or reserved orca (warns and uses headless). herdr-tab is a deprecated auto-detect alias. Missing Herdr context warns and uses headless." })),
   readOnly: Type.Optional(Type.Boolean({ description: "Allow only read, grep, find, and ls (or a narrower profile list); disable extension, skill, prompt template, and MCP discovery" })),
   background: Type.Optional(Type.Boolean({ description: "Return immediately and deliver the result later as one follow-up message; works for single, tasks, and chain" })),
   jobId: Type.Optional(Type.String({ description: "Background job id for action cancel" })),
@@ -216,26 +204,43 @@ export function createChildMetrics(emit: (name: string, data: unknown) => void, 
   };
 }
 
-function trimOutput(text: string): string {
-  if (Buffer.byteLength(text) <= OUTPUT_CAP) return text;
-  let value = text.slice(0, OUTPUT_CAP);
-  while (Buffer.byteLength(value) > OUTPUT_CAP) value = value.slice(0, -1);
-  return `${value}\n\n[Output truncated to 50 KB]`;
+const TRUNCATED = "\n\n[Output truncated to 50 KB]";
+function trimOutput(text: string, limit = OUTPUT_CAP): string {
+  if (Buffer.byteLength(text) <= limit) return text;
+  const bytes = Buffer.from(text);
+  let end = limit - Buffer.byteLength(TRUNCATED);
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.toString("utf8", 0, end) + TRUNCATED;
+}
+
+/** Keep each short field intact; large fields share whatever budget remains. */
+function capResultText(fields: Array<string | undefined>): Array<string | undefined> {
+  const ordered = fields.flatMap((text, index) => text ? [{ text, index, size: Buffer.byteLength(text) }] : [])
+    .sort((a, b) => a.size - b.size);
+  let remaining = OUTPUT_CAP;
+  ordered.forEach(({ text, index }, i) => {
+    const bounded = trimOutput(text, Math.floor(remaining / (ordered.length - i)));
+    fields[index] = bounded;
+    remaining -= Buffer.byteLength(bounded);
+  });
+  return fields;
 }
 function finalText(messages: any[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m?.role !== "assistant") continue;
-    const text = m.content?.filter((p: any) => p.type === "text").map((p: any) => p.text).join("\n");
+    if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
+    const text = m.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text).join("\n");
     if (text) return text;
   }
   return "";
 }
 async function withConcurrency<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const out = new Array<R>(items.length); let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (true) { const i = next++; if (i >= items.length) return; out[i] = await fn(items[i], i); }
   }));
+  const rejected = workers.find(worker => worker.status === "rejected");
+  if (rejected) throw rejected.reason;
   return out;
 }
 async function removeOldFailedRuns(): Promise<void> {
@@ -251,6 +256,23 @@ function piInvocation(args: string[]): { command: string; args: string[] } {
   const script = process.argv[1];
   if (script && !script.startsWith("/$bunfs/root/") && fs.existsSync(script)) return { command: process.execPath, args: [script, ...args] };
   return { command: "pi", args };
+}
+
+function runHeadless(invocation: WorkerInvocation, signal: AbortSignal, output: WorkerOutput): Promise<number> {
+  if (signal.aborted) return Promise.resolve(1);
+  const child = spawn(invocation.command, invocation.args, { cwd: invocation.cwd, stdio: ["ignore", "pipe", "pipe"], env: invocation.env });
+  return new Promise(resolve => {
+    const { request: stop, clear } = workerStop(child);
+    signal.addEventListener("abort", stop, { once: true });
+    child.stdout.setEncoding("utf8").on("data", output.stdout);
+    child.stderr.setEncoding("utf8").on("data", output.stderr);
+    child.on("error", error => output.stderr(error.message));
+    child.once("close", code => {
+      clear();
+      signal.removeEventListener("abort", stop);
+      resolve(code ?? 1);
+    });
+  });
 }
 
 export default function (pi: ExtensionAPI) {
@@ -271,8 +293,8 @@ export default function (pi: ExtensionAPI) {
     });
   };
   const active = new Map<string, ActiveTask>();
-  const children = new Map<string, () => void>();
-  const childExits = new Map<string, Promise<void>>();
+  const workerStops = new Map<string, (reason: string) => void>();
+  const dispatches = new Set<Promise<unknown>>();
   const workflowRuns = new Map<string, Promise<void>>();
   const closingWorkflows = new Set<string>();
   const closingAgents = new Set<string>();
@@ -310,10 +332,10 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_e, ctx) => { widgetCtx = ctx; shuttingDown = false; await removeOldFailedRuns(); updateWidget(); });
   pi.on("session_shutdown", async () => {
     shuttingDown = true;
+    for (const stop of workerStops.values()) stop("Parent session shut down");
     for (const job of backgroundJobs.values()) { job.cancelled = true; job.controller.abort(); }
-    for (const [id, cancel] of children) { const task = active.get(id); if (task) { task.status = "aborted"; task.reason ??= "Parent session shut down"; } cancel(); }
-    active.clear(); widgetCtx = undefined;
-    await Promise.all(childExits.values());
+    await Promise.allSettled(dispatches);
+    widgetCtx = undefined;
   });
 
   // Keep cleanup policy in one action implementation so tools and other extensions cannot diverge.
@@ -325,24 +347,18 @@ export default function (pi: ExtensionAPI) {
         // A run may be preparing before its first registry write. Mark it closing and await
         // every reserved run before deciding whether workflow metadata exists.
         let workflow = await readWorkflow(workflowId);
-        const exits: Promise<void>[] = [];
-        const stop = (ownerId: string) => {
-          const task = active.get(ownerId);
-          if (task) { task.status = "aborted"; task.reason = "Workflow closed"; active.delete(ownerId); }
-          children.get(ownerId)?.();
-          const exit = childExits.get(ownerId); if (exit) exits.push(exit);
-        };
+        const stop = (ownerId: string) => workerStops.get(ownerId)?.("Workflow closed");
         for (const agent of Object.values(workflow?.agents ?? {})) stop(agent.ownerId);
-        for (const ownerId of children.keys()) if (ownerId.startsWith(`${safeId(workflowId)}:`)) stop(ownerId);
-        updateWidget();
-        exits.push(...[...workflowRuns.entries()].filter(([id]) => id.startsWith(`${safeId(workflowId)}:`)).map(([, run]) => run));
-        await Promise.all(exits);
+        for (const ownerId of workerStops.keys()) if (ownerId.startsWith(`${safeId(workflowId)}:`)) stop(ownerId);
+        const runs = [...workflowRuns.entries()].filter(([id]) => id.startsWith(`${safeId(workflowId)}:`)).map(([, run]) => run);
+        await Promise.all(runs);
+        for (const ownerId of unpersistedStops) if (ownerId.startsWith(`${safeId(workflowId)}:`)) await requireStopped(ownerId);
         workflow = await readWorkflow(workflowId);
         if (!workflow) return `Workflow ${workflowId} is already closed`;
         return await mutateWorkflow(workflowId, async () => {
           const current = await readWorkflow(workflowId);
           if (!current) return `Workflow ${workflowId} is already closed`;
-          await Promise.all(Object.values(current.agents).map(requireHerdrStopped));
+          for (const agent of Object.values(current.agents)) await requireStopped(agent.ownerId, agent);
           const failedAgents = Object.values(current.agents).filter(a => a.status === "failed" || a.status === "aborted");
           // Successful child sessions never accompany retained failed diagnostics.
           await Promise.all(Object.values(current.agents).filter(a => a.status === "done").map(a => fs.promises.rm(a.sessionDir, { recursive: true, force: true })));
@@ -369,13 +385,18 @@ export default function (pi: ExtensionAPI) {
       if (workflowLifecycle && (!params.workflowId || !params.agentId)) throw new Error("workflow lifecycle requires workflowId and agentId");
       if (workflowLifecycle && (params.tasks?.length || params.chain?.length)) throw new Error("workflow lifecycle supports only a single task; send one job at a time");
       const specs = normalize(params);
-      const agentDir = getAgentDir();
       const scope: AgentScope = (params.agentScope as AgentScope | undefined) ?? "user";
       const discovery = profiles ? discoverAgents(ctx.cwd, scope) : { agents: [GENERAL], projectAgentsDir: null }; const agents = discovery.agents;
       const requested = specs.map(s => agents.find(a => a.name === s.agent));
       const missing = specs.filter((_, i) => !requested[i]).map(s => s.agent);
       if (missing.length) throw new Error(`Unknown agents: ${missing.join(", ")}. Available: ${agents.map(a => a.name).join(", ") || "none"}`);
       const project = requested.filter((a): a is AgentConfig => a?.source === "project");
+      if (project.length && (params.confirmProjectAgents ?? true) && ctx.hasUI) {
+        const ok = await ctx.ui.confirm("Run project-local agents?", `${project.map(a => a.name).join(", ")}\n${discovery.projectAgentsDir}\n\nThese prompts are repository-controlled.`);
+        if (!ok) throw new Error("Project-local agents were not approved");
+      }
+      const execution = loadExecutionModel(path.join(getAgentDir(), "subagents.json"), { transport: params.transport, env: process.env });
+      for (const warning of execution.warnings) warn(ctx, warning);
       const workflowRunId = workflowLifecycle ? `${safeId(params.workflowId!)}:${safeId(params.agentId!)}` : undefined;
       let releaseWorkflowRun: (() => void) | undefined;
       if (workflowRunId) {
@@ -389,11 +410,6 @@ export default function (pi: ExtensionAPI) {
       let workflowStartedAt: number | undefined;
       let workflowAttemptPersisted = false;
       try {
-        const transport = await resolveTransport(params.transport, agentDir);
-        if (project.length && (params.confirmProjectAgents ?? true) && ctx.hasUI) {
-          const ok = await ctx.ui.confirm("Run project-local agents?", `${project.map(a => a.name).join(", ")}\n${discovery.projectAgentsDir}\n\nThese prompts are repository-controlled.`);
-          if (!ok) throw new Error("Project-local agents were not approved");
-        }
         const runId = workflowLifecycle ? `workflow-${safeId(params.workflowId!)}` : `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
         const runDir = path.join(RUN_ROOT, runId);
         const timeout = (params.timeoutMinutes ?? DEFAULT_TIMEOUT_MS / 60_000) * 60_000;
@@ -401,7 +417,7 @@ export default function (pi: ExtensionAPI) {
       const runOne = async (spec: TaskSpec, index: number, prior = ""): Promise<RunResult> => {
         const agent = requested[specs.indexOf(spec)]!;
         const id = workflowLifecycle ? `${safeId(params.workflowId!)}:${safeId(params.agentId!)}` : `${runId}-${index + 1}`;
-        const task = prior ? spec.task.replace(/\{previous\}/g, prior) : spec.task;
+        const task = prior ? spec.task.replace(/\{previous\}/g, () => prior) : spec.task;
         const state: ActiveTask = { ...spec, task, id, status: "queued", contextTokens: 0, workflowId: workflowLifecycle ? params.workflowId : undefined, agentId: workflowLifecycle ? params.agentId : undefined };
         const metrics = createChildMetrics((name, data) => pi.events.emit(name, data), parentToolCallId, index);
         const activity = createAgentActivity((name, data) => pi.events.emit(name, data), {
@@ -414,23 +430,23 @@ export default function (pi: ExtensionAPI) {
         const publishActivity = () => activity.update({ model: state.modelUsed, progress: { label: activityTool },
           stats: { turns: activityTurns, toolCalls: activityToolCalls, tokens: activityTokens } });
         let completedSuccessfully = false;
+        let herdr: HerdrDispatch | undefined;
+        let cleanupWarning: string | undefined;
+        let exitCode: number;
+        let diagnostics: string | undefined;
+        const usage = { input: 0, output: 0, cost: 0, turns: 0 };
         try {
         active.set(id, state); updateWidget();
         // Fresh reviewers get a new directory/context. The running-run guard above
         // makes this reset safe: it never deletes a live persisted session.
-        const validateIdentity = (prior: WorkflowAgentRecord | undefined) => {
+        const validateIdentity = async (prior: WorkflowAgentRecord | undefined) => {
+          await requireStopped(id, prior);
           if (!prior) return;
           if (!profiles && (prior.profile !== agent.name || prior.builtin !== true)) throw new Error("Cannot resume a named-profile workflow as general-purpose. Relaunch with PI_SUBAGENT_PROFILES=1 or use a new workflow identity.");
           if ((profiles && prior.builtin === true) || prior.profile !== agent.name || prior.cwd !== path.resolve(spec.cwd)) throw new Error("A workflow agent cannot change profile or working directory when resumed");
         };
-        if (workflowLifecycle) {
-          const prior = (await readWorkflow(params.workflowId!))?.agents[params.agentId!];
-          await requireHerdrStopped(prior);
-          validateIdentity(prior);
-        }
-        // A Herdr attempt must not overwrite the last saved transcript even if
-        // cancellation races its snapshot copy or the registry update fails.
-        const sessionDir = workflowLifecycle ? path.join(runDir, `session-${safeId(params.agentId!)}${params.freshSession || transport === "herdr-tab" ? `-${crypto.randomUUID()}` : ""}`) : path.join(runDir, `session-${index + 1}`);
+        if (workflowLifecycle) await validateIdentity((await readWorkflow(params.workflowId!))?.agents[params.agentId!]);
+        const sessionDir = workflowLifecycle ? path.join(runDir, `session-${safeId(params.agentId!)}${params.freshSession ? `-${crypto.randomUUID()}` : ""}`) : path.join(runDir, `session-${index + 1}`);
         await fs.promises.mkdir(sessionDir, { recursive: true });
         let workflow: WorkflowRecord | undefined;
         let existing: WorkflowAgentRecord | undefined;
@@ -439,34 +455,26 @@ export default function (pi: ExtensionAPI) {
           await mutateWorkflow(params.workflowId!, async () => {
             workflow = await readWorkflow(params.workflowId!);
             existing = workflow?.agents[params.agentId!];
-            await requireHerdrStopped(existing);
-            validateIdentity(existing);
+            await validateIdentity(existing);
             workflowStartedAt = state.startedAt;
             const now = new Date().toISOString();
             workflow ??= { workflowId: params.workflowId!, runDir, agents: {}, createdAt: now, updatedAt: now };
             const selectedModel = spec.model ?? agent.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
             const maxTokens = clampMaxTokens(resolveMaxTokens({ perCall: spec.maxTokens, existing: existing?.maxTokens, profile: agent.maxTokens }), modelMaxTokens(ctx, selectedModel));
             const idleWaitingMs = (existing?.idleWaitingMs ?? 0) + (existing?.lastEndedAt ? Math.max(0, Date.now() - Date.parse(existing.lastEndedAt)) : 0);
-            workflow.agents[params.agentId!] = { workflowId: params.workflowId!, agentId: params.agentId!, profile: agent.name, ...(!profiles ? { builtin: true as const } : {}),
-              sessionDir: transport === "herdr-tab" && existing?.sessionFile ? path.dirname(existing.sessionFile) : sessionDir,
-              sessionFile: params.freshSession && transport === "headless" ? undefined : existing?.sessionFile, status: "running", model: spec.model ?? agent.model, thinking: spec.thinking ?? agent.thinking ?? pi.getThinkingLevel(), maxTokens,
+            workflow.agents[params.agentId!] = { workflowId: params.workflowId!, agentId: params.agentId!, profile: agent.name, ...(!profiles ? { builtin: true as const } : {}), sessionDir,
+              sessionFile: params.freshSession ? undefined : existing?.sessionFile, status: "running", model: spec.model ?? agent.model, thinking: spec.thinking ?? agent.thinking ?? pi.getThinkingLevel(), maxTokens,
               cwd: path.resolve(spec.cwd), createdAt: existing?.createdAt ?? now, updatedAt: now, ownerId: id, lastTask: task, lastResult: existing?.lastResult,
               activeRunMs: existing?.activeRunMs ?? 0, idleWaitingMs }; 
             await writeWorkflow(workflow);
-            await discardHerdrProof(existing?.herdrRecovery);
           });
           workflowAttemptPersisted = true;
         }
-        const promptFile = path.join(runDir, `prompt-${index + 1}.md`);
-        await fs.promises.writeFile(promptFile, `${agent.systemPrompt}\n\nYou are a child subagent. You cannot delegate to other agents. Report completion, files changed, and unresolved issues.`);
-        const args = transport === "headless" ? ["--mode", "json", "-p", "--session-dir", sessionDir] : [];
-        let sessionFile: string | undefined;
-        if (!params.freshSession && existing?.sessionFile && fs.existsSync(existing.sessionFile)) {
-          sessionFile = existing.sessionFile;
-          if (transport === "headless") args.push("--session", existing.sessionFile);
-        }
-        const excluded = transport === "herdr-tab" ? HERDR_DELEGATION_TOOLS.join(",") : "subagent";
-        args.push("--name", `subagent:${agent.name}:${id}`, "--extension", CHILD_GUARD, "--exclude-tools", excluded, "--append-system-prompt", promptFile);
+        const promptFile = path.join(sessionDir, "prompt.md");
+        await fs.promises.writeFile(promptFile, `${agent.systemPrompt}\n\nYou are a child subagent. You cannot delegate to other agents. Report completion, files changed, and unresolved issues.`, { mode: 0o600 });
+        const args = ["--mode", "json", "-p", "--session-dir", sessionDir];
+        if (!params.freshSession && existing?.sessionFile && fs.existsSync(existing.sessionFile)) args.push("--session", existing.sessionFile);
+        args.push("--name", `subagent:${agent.name}:${id}`, "--extension", CHILD_GUARD, "--exclude-tools", "subagent", "--append-system-prompt", promptFile);
         const selectedModel = spec.model ?? agent.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
         const maxTokens = clampMaxTokens(resolveMaxTokens({ perCall: spec.maxTokens, existing: existing?.maxTokens, profile: agent.maxTokens }), modelMaxTokens(ctx, selectedModel));
         const selectedThinking = spec.thinking ?? agent.thinking ?? pi.getThinkingLevel(); state.modelUsed = selectedModel; state.thinkingUsed = selectedThinking; state.maxTokens = maxTokens;
@@ -478,120 +486,110 @@ export default function (pi: ExtensionAPI) {
         if (params.readOnly) args.push("--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-approve");
         if (allowed?.length) args.push("--tools", allowed.join(","));
         else if (params.readOnly) args.push("--no-tools");
-        if (workflowLifecycle && (closingWorkflows.has(params.workflowId!) || closingAgents.has(id))) throw new Error(`Workflow agent ${params.workflowId}/${params.agentId} is closing`);
+        args.push(`Task: ${task}`);
         const messages: any[] = []; let stderr = ""; let stopReason = ""; let errorMessage = "";
-        let herdrSnapshot: string | undefined;
-        let herdrLaunchAttempted: boolean | undefined;
-        const usage = { input: 0, output: 0, cost: 0, turns: 0 };
-        const observe = (e: any) => {
-          if (e.type === "tool_execution_start") { state.currentTool = `${e.toolName} ${JSON.stringify(e.args ?? {}).slice(0, 100)}`; state.currentToolStartedAt = Date.now(); updateWidget(); activityTool = typeof e.toolName === "string" ? e.toolName : "Tool running"; activityToolCalls++; publishActivity(); }
-          if (e.type === "tool_execution_end") { state.currentTool = undefined; state.currentToolStartedAt = undefined; updateWidget(); activityTool = "Thinking"; publishActivity(); }
-          if (e.type === "message_end" && e.message) {
-            messages.push(e.message);
-            metrics.observe(e.message);
-            if (e.message.role === "assistant") { const u = e.message.usage; usage.turns++; usage.input += u?.input ?? 0; usage.output += u?.output ?? 0; usage.cost += u?.cost?.total ?? 0; state.contextTokens = u?.totalTokens ?? 0; state.modelUsed = e.message.model; stopReason = e.message.stopReason ?? ""; errorMessage = e.message.errorMessage ?? ""; }
-            if (e.message.role === "assistant") { activityTurns++; activityTokens = e.message.usage?.totalTokens; publishActivity(); }
-            onUpdate?.({ content: [{ type: "text", text: finalText(messages) || `${agent.name} is working...` }], details: { mode: "single", results: [] } }); updateWidget();
-          }
-        };
-        // Keep raw workflow identity separate from the sanitized internal ID. Only
-        // this explicit overlay (not process.env) is serialized into Herdr argv.
-        const env: Record<string, string> = { PI_SUBAGENT_CHILD: "1", PI_SUBAGENT_ID: id,
+        // Keep the raw workflow identity separate from the sanitized run ID.
+        const env: NodeJS.ProcessEnv = { ...process.env, PI_SUBAGENT_CHILD: "1", PI_SUBAGENT_ID: id,
           ...(workflowLifecycle ? { PI_WORKFLOW_ID: params.workflowId!, PI_WORKFLOW_ROLE: params.agentId! } : {}) };
         if (maxTokens !== undefined) env.PI_SUBAGENT_MAX_TOKENS = String(maxTokens);
         if (params.readOnly) env.PI_SUBAGENT_READ_ONLY_TOOLS = allowed?.join(",") || "none";
+        const invocation = { ...piInvocation(args), cwd: path.resolve(spec.cwd), env };
         const controller = new AbortController();
-        const abort = () => { state.reason ??= "Aborted by parent"; state.status = "aborted"; controller.abort(); };
-        if (signal?.aborted || shuttingDown) abort(); else signal?.addEventListener("abort", abort, { once: true });
-        const timer = setTimeout(() => { state.reason ??= `Timed out after ${Math.round(timeout / 60_000)} minutes`; controller.abort(); }, timeout);
-        children.set(id, () => controller.abort());
-        const worker = (async () => {
-          if (controller.signal.aborted) return 1;
-          if (transport === "herdr-tab") {
-            const recovery = workflowLifecycle ? {
-              root: workflowDir(params.workflowId!),
-              reserve: (proof: HerdrRecovery) => mutateWorkflow(params.workflowId!, async () => {
-                const current = await readWorkflow(params.workflowId!);
-                const agent = current?.agents[params.agentId!];
-                if (!current || !agent) throw new Error("Cannot reserve Herdr worker without its workflow record");
-                agent.herdrRecovery = proof;
-                await writeWorkflow(current);
-              }),
-            } : undefined;
-            const result = await runHerdrWorker({ cwd: spec.cwd, args, task, agentDir, env, signal: controller.signal, onEvent: observe, sessionDir, sessionFile, recovery });
-            stderr = result.stderr ?? "";
-            herdrSnapshot = result.snapshot;
-            herdrLaunchAttempted = result.launchAttempted;
-            if (result.cleanupError) state.reason = [state.reason || stderr, result.cleanupError].filter(Boolean).join("; ");
-            if (result.aborted) stopReason = "aborted";
-            return result.code;
-          }
-          const invocation = piInvocation([...args, `Task: ${task}`]);
-          return new Promise<number>(resolve => {
-            const child = spawn(invocation.command, invocation.args, { cwd: spec.cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
-            let buffer = "";
-            let killTimer: ReturnType<typeof setTimeout> | undefined;
-            const kill = () => { child.kill("SIGTERM"); killTimer = setTimeout(() => child.kill("SIGKILL"), 5000); };
-            controller.signal.addEventListener("abort", kill, { once: true });
-            const line = (raw: string) => {
-              if (!raw.trim()) return; let event: any; try { event = JSON.parse(raw); } catch { return; }
-              observe(event);
-            };
-            child.stdout.on("data", d => { buffer += d; const lines = buffer.split("\n"); buffer = lines.pop() ?? ""; lines.forEach(line); });
-            child.stderr.on("data", d => stderr += d.toString()); child.on("error", e => { stderr += e.message; });
-            child.on("close", code => {
-              controller.signal.removeEventListener("abort", kill);
-              clearTimeout(killTimer);
-              if (buffer.trim()) line(buffer);
-              resolve(code ?? 1);
-            });
-          });
-        })();
-        childExits.set(id, worker.then(() => {}, () => {}));
-        const exitCode = await worker.finally(() => {
-          signal?.removeEventListener("abort", abort);
+        let cancelled = false, buffer = "";
+        const stop = (reason: string, aborted = true) => {
+          if (controller.signal.aborted) return;
+          state.reason = reason; cancelled = aborted; controller.abort();
+        };
+        const abort = () => stop("Aborted by parent");
+        const line = (raw: string) => {
+            if (!raw.trim()) return; let e: any; try { e = JSON.parse(raw); } catch { return; }
+            if (e?.type === "tool_execution_start") { state.currentTool = `${e.toolName} ${JSON.stringify(e.args ?? {}).slice(0, 100)}`; state.currentToolStartedAt = Date.now(); updateWidget(); activityTool = typeof e.toolName === "string" ? e.toolName : "Tool running"; activityToolCalls++; publishActivity(); }
+            if (e?.type === "tool_execution_end") { state.currentTool = undefined; state.currentToolStartedAt = undefined; updateWidget(); activityTool = "Thinking"; publishActivity(); }
+            if (e?.type === "message_end" && e.message) {
+              messages.push(e.message);
+              metrics.observe(e.message);
+              if (e.message.role === "assistant") { const u = e.message.usage; usage.turns++; usage.input += u?.input ?? 0; usage.output += u?.output ?? 0; usage.cost += u?.cost?.total ?? 0; state.contextTokens = u?.totalTokens ?? 0; state.modelUsed = e.message.model; stopReason = e.message.stopReason ?? stopReason; errorMessage = e.message.errorMessage ?? errorMessage; }
+              if (e.message.role === "assistant") { activityTurns++; activityTokens = e.message.usage?.totalTokens; publishActivity(); }
+              try {
+                onUpdate?.({ content: [{ type: "text", text: trimOutput(finalText(messages)) || `${agent.name} is working...` }], details: { mode: "single", results: [] } });
+              } catch { /* A disconnected observer must not interrupt the worker. */ }
+              updateWidget();
+            }
+        };
+        const outputStream: WorkerOutput = {
+          stdout(text) { const lines = (buffer + text).split("\n"); buffer = lines.pop() ?? ""; lines.forEach(line); },
+          stderr(text) { stderr += text; },
+        };
+        workerStops.set(id, stop);
+        const timer = setTimeout(() => stop(`Timed out after ${timeout / 60_000} minutes`, false), timeout);
+        if (shuttingDown) stop("Parent session shut down");
+        else if (workflowLifecycle && closingWorkflows.has(params.workflowId!)) stop("Workflow closed");
+        else if (workflowLifecycle && closingAgents.has(id)) stop("Agent closed");
+        if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
+        try {
+          if (execution.executionModel === "herdr") {
+            herdr = new HerdrDispatch(env);
+            exitCode = await herdr.run(invocation, controller.signal, outputStream);
+          } else exitCode = await runHeadless(invocation, controller.signal, outputStream);
+        } catch (error) {
+          stderr += `${herdr ? "Herdr launch/transport failed: " : "Child launch failed: "}${error instanceof Error ? error.message : String(error)}\n`;
+          exitCode = 1;
+        } finally {
+          workerStops.delete(id);
+          if (workflowLifecycle && herdr?.terminationUnconfirmed) unpersistedStops.add(id);
           clearTimeout(timer);
-          children.delete(id); childExits.delete(id);
-        });
-        const output = trimOutput(finalText(messages));
-        const aborted = (state.status as Status) === "aborted" || stopReason === "aborted";
-        const failed = exitCode !== 0 || stopReason === "error" || aborted || Boolean(state.reason);
-        state.status = aborted ? "aborted" : failed ? "failed" : "done"; state.output = output; state.reason ||= errorMessage || (failed ? stderr.trim() || (aborted ? "Child aborted" : `Child exited with code ${exitCode}`) : undefined); state.currentTool = undefined; state.currentToolStartedAt = undefined; updateWidget();
-        active.delete(id); updateWidget();
+          signal?.removeEventListener("abort", abort);
+        }
+        if (buffer.trim()) line(buffer);
+        const failed = exitCode !== 0 || stopReason === "error" || stopReason === "aborted" || Boolean(state.reason);
+        state.status = cancelled ? "aborted" : failed ? "failed" : "done";
+        const failureStderr = failed ? stderr.trim() : "";
+        const reason = state.reason || errorMessage || (failed ? failureStderr || `Child exited with code ${exitCode}` : undefined);
+        [state.reason, diagnostics, state.output] = capResultText([reason, failureStderr && failureStderr !== reason ? failureStderr : undefined, finalText(messages)]);
+        state.currentTool = undefined; state.currentToolStartedAt = undefined; updateWidget();
         if (workflowLifecycle) await mutateWorkflow(params.workflowId!, async () => {
           workflow = await readWorkflow(params.workflowId!);
           if (workflow?.agents[params.agentId!]) {
-            const record = workflow.agents[params.agentId!];
-            if (transport === "headless") {
-              const files = (await fs.promises.readdir(sessionDir).catch(() => [] as string[])).filter(f => f.endsWith(".jsonl")).sort();
-              if (files.length) record.sessionFile = path.join(sessionDir, files[files.length - 1]);
-            } else if (state.status === "done" && herdrSnapshot) {
-              record.sessionFile = herdrSnapshot;
-              record.sessionDir = sessionDir;
-            }
+            const files = (await fs.promises.readdir(sessionDir).catch(() => [] as string[])).filter(f => f.endsWith(".jsonl")).sort();
+            const record = workflow.agents[params.agentId!]; record.sessionFile = files.length ? path.join(sessionDir, files[files.length - 1]) : record.sessionFile;
             record.status = state.status; record.updatedAt = new Date().toISOString(); record.lastEndedAt = record.updatedAt;
             record.activeRunMs = (record.activeRunMs ?? 0) + Math.max(0, Date.now() - (state.startedAt ?? Date.now()));
-            record.lastResult = output.slice(0, 2000); record.reason = state.reason;
-            const proof = record.herdrRecovery;
-            const stopped = proof && (herdrLaunchAttempted === false || await herdrStopProved(proof));
-            if (stopped) delete record.herdrRecovery;
+            record.lastResult = state.output?.slice(0, 2000); record.reason = state.reason;
+            if (herdr?.terminationUnconfirmed) record.terminationUnconfirmed = true;
             await writeWorkflow(workflow);
-            if (stopped) await discardHerdrProof(proof);
+            unpersistedStops.delete(id);
           }
         });
         completedSuccessfully = true;
-        return { ...state, exitCode, usage };
         } catch (error) {
           activityError = error instanceof Error ? error.message : String(error);
+          if (workflowLifecycle) try {
+            await mutateWorkflow(params.workflowId!, async () => {
+              const workflow = await readWorkflow(params.workflowId!); const record = workflow?.agents[params.agentId!];
+              const endedAt = Date.now();
+              if (!workflow || !record || !settleExceptionalWorkflowTiming(record, workflowStartedAt, endedAt, workflowAttemptPersisted)) return;
+              record.status = state.status === "aborted" || closingWorkflows.has(params.workflowId!) || closingAgents.has(id) ? "aborted" : "failed";
+              record.reason = activityError; record.updatedAt = new Date(endedAt).toISOString(); record.lastEndedAt = record.updatedAt;
+              if (herdr?.terminationUnconfirmed) record.terminationUnconfirmed = true;
+              await writeWorkflow(workflow);
+              unpersistedStops.delete(id);
+            });
+          } catch (persistenceError) {
+            warn(ctx, `Could not record subagent failure: ${String(persistenceError)}`);
+          }
           throw error;
         } finally {
+          cleanupWarning = await herdr?.cleanup();
+          if (cleanupWarning && (!completedSuccessfully || shuttingDown)) warn(ctx, cleanupWarning);
           // Final persistence can throw after the subprocess already set status=done.
           metrics.finish(state, !completedSuccessfully);
-          const cancelled = state.status === "aborted" || signal?.aborted || shuttingDown || (workflowLifecycle && (closingWorkflows.has(params.workflowId!) || closingAgents.has(id)));
+          const cancelled = state.status === "aborted" || (!completedSuccessfully && (signal?.aborted || shuttingDown ||
+            (workflowLifecycle && (closingWorkflows.has(params.workflowId!) || closingAgents.has(id)))));
           activity.finish(cancelled ? "cancelled" : completedSuccessfully && state.status === "done" ? "completed" : "failed",
             activityError ?? state.reason ?? state.output ?? "");
           active.delete(id); updateWidget();
         }
+        return { ...state, exitCode, usage, ...(cleanupWarning ? { cleanupWarning } : {}), ...(diagnostics ? { diagnostics } : {}) };
       };
 
       let results: RunResult[] = [];
@@ -602,26 +600,26 @@ export default function (pi: ExtensionAPI) {
       else results = [await runOne(specs[0], 0)];
       const failed = results.filter(r => r.status !== "done");
       if (!workflowLifecycle && !failed.length) await fs.promises.rm(runDir, { recursive: true, force: true });
-      const summaries = results.map(r => `### ${r.agent} — ${r.status}\n${r.status === "done" ? r.output || "(no output)" : `Reason: ${r.reason || "unknown failure"}\nSession: ${r.sessionDir}`}`);
+      const summaries = results.map(r => {
+        const outcome = r.status === "done" ? r.output || "(no output)" : `Reason: ${r.reason || "unknown failure"}\nSession: ${r.sessionDir}`;
+        return trimOutput([`### ${r.agent} — ${r.status}`, r.cleanupWarning && `Warning: ${r.cleanupWarning}`, outcome,
+          r.diagnostics && `Diagnostics: ${r.diagnostics}`, r.status !== "done" && r.output && `Partial output: ${r.output}`].filter(Boolean).join("\n"));
+      });
         return { content: [{ type: "text" as const, text: `${results.length - failed.length}/${results.length} subagents completed\n\n${summaries.join("\n\n---\n\n")}` }], details: { mode: workflowLifecycle ? "workflow" : params.chain?.length ? "chain" : params.tasks?.length ? "parallel" : "single", results } as Details };
-      } catch (error: any) {
-        if (workflowLifecycle) await mutateWorkflow(params.workflowId!, async () => {
-          const workflow = await readWorkflow(params.workflowId!); const record = workflow?.agents[params.agentId!];
-          if (workflow && record) {
-            const endedAt = Date.now();
-            // If the running record was written, its resume idle interval is already
-            // charged. If setup failed first, preserve that interval before closing it.
-            if (!settleExceptionalWorkflowTiming(record, workflowStartedAt, endedAt, workflowAttemptPersisted)) return;
-            record.status = closingWorkflows.has(params.workflowId!) || closingAgents.has(workflowRunId!) ? "aborted" : "failed";
-            record.reason = error.message; record.updatedAt = new Date(endedAt).toISOString(); record.lastEndedAt = record.updatedAt;
-            await writeWorkflow(workflow);
-          }
-        });
-        throw error;
       } finally {
         if (workflowRunId) { active.delete(workflowRunId); updateWidget(); }
         releaseWorkflowRun?.();
       }
+  };
+
+  function warn(ctx: ExtensionContext, text: string) {
+    try { if (ctx.hasUI) ctx.ui.notify(text, "warning"); else console.error(text); } catch { /* Reporting is best effort. */ }
+  }
+  const dispatch = (...args: Parameters<typeof runSubagent>) => {
+    const run = runSubagent(...args);
+    dispatches.add(run);
+    void run.then(() => dispatches.delete(run), () => dispatches.delete(run));
+    return run;
   };
 
   // Background jobs run the same code path with their own abort signal, so the
@@ -665,7 +663,7 @@ export default function (pi: ExtensionAPI) {
     const jobId = `bg-${++backgroundSeq}`;
     const job = { controller: new AbortController(), agent, task: specs[0].task, startedAt: Date.now(), cancelled: false };
     backgroundJobs.set(jobId, job);
-    void runSubagent({ ...params, background: undefined }, job.controller.signal, undefined, ctx, parentToolCallId).then(
+    void dispatch({ ...params, background: undefined }, job.controller.signal, undefined, ctx, parentToolCallId).then(
       result => result.content.map(c => c.text).join("\n"),
       (error: any) => `Background subagent failed: ${error?.message ?? String(error)}`,
     ).then(text => {
@@ -702,15 +700,15 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "subagent", label: "Subagent",
-    description: `${profiles ? "Delegate to an exact named profile; use list_agent_profiles for discovery." : "Delegate a task to the built-in general-purpose agent; no profile is needed."} Default to single mode. Use tasks only when parallel execution is explicitly requested. Child sessions use normal Pi context and compaction rules, are removed on success, and retained for 24 hours on failure. Maximum ${MAX_TASKS} tasks, ${MAX_CONCURRENCY} concurrent, 30 minute default timeout.`,
+    description: `${profiles ? "Delegate to an exact named profile; use list_agent_profiles for discovery." : "Delegate a task to the built-in general-purpose agent; no profile is needed."} Default to single mode. Use tasks only when parallel execution is explicitly requested. Child sessions use normal Pi context and compaction rules, are removed on success, and retained for 24 hours on failure. Maximum ${MAX_TASKS} tasks, ${MAX_CONCURRENCY} concurrent, 30 minute default timeout. Execution defaults to headless; subagents.json executionModel or per-call transport selects headless, herdr, or reserved orca (headless fallback).`,
     promptSnippet: "Delegate isolated tasks to one or more subagents",
     promptGuidelines: [
       profiles ? "Use list_agent_profiles to discover exact profile names for subagent." : "Use subagent with a task alone; it runs the built-in general-purpose agent.",
       "Use subagent in single mode unless the user explicitly requests parallel agents.",
       "Do not delegate trivial work; use subagent for bounded tasks benefiting from isolated context.",
       "Subagents cannot create other subagents. Callers must serialize writing stages in an isolated worktree; parallel same-worktree mutation is unsafe.",
-      "Set background: true (any mode) to keep working while the subagent runs; its result arrives later as a follow-up message, so do not poll for it.",
       "Use readOnly: true for a reviewer that must not make changes. Leave transport unset unless overriding the user's configured transport.",
+      "Set background: true (any mode) to keep working while the subagent runs; its result arrives later as a follow-up message, so do not poll for it.",
     ],
     parameters: paramsSchema(profiles),
     async execute(_id, params, signal, onUpdate, ctx) {
@@ -722,7 +720,7 @@ export default function (pi: ExtensionAPI) {
         const workflowText = workflows.length ? workflows.map(w => `${w.workflowId}: ${Object.values(w.agents).map(a => {
           const active = a.activeRunMs ?? 0;
           const idle = (a.idleWaitingMs ?? 0) + (a.status !== "running" && a.lastEndedAt ? Math.max(0, Date.now() - Date.parse(a.lastEndedAt)) : 0);
-          return `${a.agentId}=${a.status} (cumulative active run time ${active}ms; persistent idle/waiting time ${idle}ms)`;
+          return `${a.agentId}=${a.status}${unconfirmedStop(a.ownerId, a) || a.herdrRecovery ? " (unavailable: worker termination unconfirmed)" : ""} (cumulative active run time ${active}ms; persistent idle/waiting time ${idle}ms)`;
         }).join(", ") || "no agents"}`).join("\n") : "No workflow agents.";
         const jobs = describeJobs();
         const text = `${workflowText}\n\n${jobs.length ? `Background jobs:\n${jobs.join("\n")}` : "No background jobs."}`;
@@ -738,16 +736,12 @@ export default function (pi: ExtensionAPI) {
         if (closingAgents.has(ownerId)) throw new Error(`Workflow agent ${params.workflowId}/${params.agentId} is already closing`);
         closingAgents.add(ownerId);
         try {
-          const task = active.get(ownerId);
-          if (task) { task.status = "aborted"; task.reason = "Agent closed"; active.delete(ownerId); }
-          children.get(ownerId)?.();
-          updateWidget();
-          const exit = childExits.get(ownerId); const run = workflowRuns.get(ownerId);
-          await Promise.all([exit, run].filter((value): value is Promise<void> => Boolean(value)));
+          workerStops.get(ownerId)?.("Agent closed");
+          await workflowRuns.get(ownerId);
           await mutateWorkflow(params.workflowId, async () => {
             const workflow = await readWorkflow(params.workflowId!); const agent = workflow?.agents[params.agentId!];
+            await requireStopped(ownerId, agent);
             if (!workflow || !agent) throw new Error(`Unknown workflow agent: ${params.workflowId}/${params.agentId}`);
-            await requireHerdrStopped(agent);
             const failed = agent.status === "failed" || agent.status === "aborted";
             if (!failed) await fs.promises.rm(agent.sessionDir, { recursive: true, force: true });
             else if (fs.existsSync(agent.sessionDir)) {
@@ -756,7 +750,6 @@ export default function (pi: ExtensionAPI) {
               await fs.promises.utimes(retained, new Date(), new Date());
             }
             delete workflow.agents[params.agentId!]; await writeWorkflow(workflow);
-            await discardHerdrProof(agent.herdrRecovery);
           });
         } finally { closingAgents.delete(ownerId); }
         return { content: [{ type: "text", text: `Closed ${params.workflowId}/${params.agentId}` }], details: { mode: "management", results: [] } as Details };
@@ -767,9 +760,9 @@ export default function (pi: ExtensionAPI) {
         return { content: [{ type: "text", text }], details: { mode: "management", results: [] } as Details };
       }
       if (params.background) return startBackground(params, ctx, _id);
-      return runSubagent(params, signal, onUpdate, ctx, _id);
+      return dispatch(params, signal, onUpdate, ctx, _id);
     },
     renderCall(args, theme) { const count = args.tasks?.length ?? args.chain?.length ?? 1; return new Text(theme.fg("toolTitle", theme.bold("subagent ")) + theme.fg("accent", count === 1 ? args.agent ?? (profiles ? "single" : "general") : `${count} agents`) + (args.background ? theme.fg("muted", " (background)") : ""), 0, 0); },
-    renderResult(result, _options, theme) { const d = result.details as Details | undefined; if (!d) return new Text("subagent", 0, 0); if (d.jobId) return new Text(theme.fg("muted", d.mode === "management" ? `cancelling ${d.jobId}` : `started ${d.jobId} in background`), 0, 0); const ok = d.results.filter(r => r.status === "done").length; return new Text(theme.fg(ok === d.results.length ? "success" : "warning", `${ok}/${d.results.length} completed`) + "\n" + d.results.map(r => `${r.status === "done" ? "✓" : "✗"} ${r.agent}: ${r.reason ?? (r.output || "").split("\n")[0]}`).join("\n"), 0, 0); },
+    renderResult(result, _options, theme) { const d = result.details as Details | undefined; if (!d) return new Text("subagent", 0, 0); if (d.jobId) return new Text(theme.fg("muted", d.mode === "management" ? `cancelling ${d.jobId}` : `started ${d.jobId} in background`), 0, 0); const ok = d.results.filter(r => r.status === "done").length; return new Text(theme.fg(ok === d.results.length ? "success" : "warning", `${ok}/${d.results.length} completed`) + "\n" + d.results.map(r => `${r.status === "done" ? "✓" : "✗"} ${r.agent}: ${r.reason ?? (r.output || "").split("\n")[0]}${r.cleanupWarning ? `\n⚠ ${r.cleanupWarning}` : ""}`).join("\n"), 0, 0); },
   });
 }
