@@ -5,7 +5,7 @@ export const TRANSPORTS = [...EXECUTION_MODELS, "herdr-tab"] as const;
 export type ExecutionModel = typeof EXECUTION_MODELS[number];
 export type Transport = typeof TRANSPORTS[number];
 export interface ExecutionResolution {
-  executionModel: Exclude<ExecutionModel, "orca">;
+  executionModel: ExecutionModel;
   warnings: string[];
 }
 interface ResolveOptions {
@@ -19,6 +19,12 @@ interface ResolveOptions {
 export function hasHerdrContext(env: NodeJS.ProcessEnv, platform = process.platform): boolean {
   return platform !== "win32" && Boolean(env.HERDR_SOCKET_PATH?.startsWith("/") &&
     (env.HERDR_PANE_ID?.trim() || env.HERDR_WORKSPACE_ID?.trim()));
+}
+
+/** Both terminal callers and structured Orca chats carry an explicit caller identity. */
+export function hasOrcaContext(env: NodeJS.ProcessEnv, platform = process.platform): boolean {
+  return platform !== "win32" && Boolean(env.ORCA_TERMINAL_HANDLE?.trim() ||
+    (env.ORCA_STRUCTURED_SESSION && env.ORCA_AGENT_SESSION_ID?.trim()));
 }
 
 const fallback = (reason: string, warnings: string[] = []): ExecutionResolution => ({
@@ -44,7 +50,10 @@ export function resolveExecutionModel({ config, transport, env, platform = proce
       warnings.push("Subagents: defaultTransport is deprecated; migrate to executionModel: headless or herdr explicitly.");
     }
   }
-  if (selected === "orca") return fallback("executionModel orca is reserved and not implemented yet", warnings);
+  if (selected === "orca") {
+    if (!hasOrcaContext(env, platform)) return fallback("Orca requires a local terminal or structured-session caller context on a non-Windows host", warnings);
+    return { executionModel: "orca", warnings };
+  }
   if (selected === "herdr" || selected === "herdr-tab") {
     if (!hasHerdrContext(env, platform)) return fallback("Herdr requires a local absolute HERDR_SOCKET_PATH and HERDR_PANE_ID or HERDR_WORKSPACE_ID on a non-Windows host", warnings);
     return { executionModel: "herdr", warnings };
