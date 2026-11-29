@@ -54,7 +54,7 @@ Set the execution model in `subagents.json` inside Pi's agent directory (`getAge
 | `herdr` | Run in a temporary tab using the inherited Herdr caller context. Requires a local absolute `HERDR_SOCKET_PATH` and a non-blank `HERDR_PANE_ID` or `HERDR_WORKSPACE_ID` on a non-Windows host. Missing context warns and falls back to headless. |
 | `orca` | Accepted and reserved for a follow-up implementation. Currently warns and falls back to headless. |
 
-Herdr Core is not supported; `herdr-core` is not an accepted value.
+**Backend scope:** `herdr-core` is explicitly excluded, not a supported or reserved backend. `executionModel: "herdr-core"` is invalid and warns before falling back to headless; per-call `transport: "herdr-core"` is rejected by the tool schema. `HC_TERMINAL_ID` and other `HC_*` variables do not participate in backend selection. Only `orca` is reserved for a follow-up backend implementation.
 
 A missing file or absent selection defaults to headless without a warning. Invalid values, a non-object JSON config, malformed JSON, or unreadable configuration warn and fall back to headless rather than blocking dispatch. Warnings appear as UI notifications when available, otherwise on stderr. Configuration is read once per dispatch (for the whole batch or chain), so edits apply to the next dispatch; management calls do not read it.
 
@@ -67,7 +67,7 @@ The optional per-call `transport` overrides the file for every worker in that ca
 
 It accepts `headless`, `herdr`, `orca`, and deprecated `herdr-tab`. An explicit override ignores the config file, even if that file is invalid or unreadable. There is no per-task override within a batch.
 
-**Migration:** `defaultTransport: "headless"` remains supported but deprecated. `defaultTransport: "herdr-tab"` remains a deprecated **auto-detect alias**: use Herdr when its required context is present; otherwise warn and use headless. Per-call `transport: "herdr-tab"` has the same meaning and emits a deprecation warning. Replace these with explicit `executionModel` / `transport` values. Precedence is **per-call `transport` > `executionModel` > legacy `defaultTransport` > headless**. If `executionModel` is present but invalid, it warns and uses headless rather than consulting the legacy key. Unconfigured sessions no longer automatically open Herdr tabs; opt in with `executionModel: "herdr"`.
+**Migration:** `defaultTransport: "headless"` remains supported but deprecated. `defaultTransport: "herdr-tab"` remains a deprecated **auto-detect alias**: use Herdr when its required context is present; otherwise warn and use headless. Per-call `transport: "herdr-tab"` has the same meaning and emits a deprecation warning. This alias only selects between `herdr` and `headless`; it never selects Herdr Core. Replace these with explicit `executionModel` / `transport` values. Precedence is **per-call `transport` > `executionModel` > legacy `defaultTransport` > headless**. If `executionModel` is present but invalid, it warns and uses headless rather than consulting the legacy key. Unconfigured sessions no longer automatically open Herdr tabs; opt in with `executionModel: "herdr"`.
 
 ### Watching workers in Herdr
 
