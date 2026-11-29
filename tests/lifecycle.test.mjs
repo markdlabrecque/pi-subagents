@@ -1,21 +1,28 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync, realpathSync, readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { createConnection, createServer } from "node:net";
+import { EventEmitter, once } from "node:events";
+import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+const inheritedChildEnv = Object.fromEntries(["PI_SUBAGENT_CHILD", "PI_WORKFLOW_ID", "PI_WORKFLOW_ROLE", ...Object.keys(process.env).filter(key => key.startsWith("HERDR_"))].map(key => [key, process.env[key]]));
+for (const key of Object.keys(inheritedChildEnv)) delete process.env[key];
+test.after(() => { for (const [key, value] of Object.entries(inheritedChildEnv)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
 const root = path.resolve(import.meta.dirname, "..");
 const index = await readFile(path.join(root, "index.ts"), "utf8");
 const widgetLayout = await readFile(path.join(root, "widget-layout.ts"), "utf8");
 const globalNodeModules = spawnSync("npm", ["root", "-g"], { encoding: "utf8" }).stdout.trim();
 const localPiRoot = path.join(os.homedir(), ".local", "lib", "node_modules", "@earendil-works", "pi-coding-agent");
-const piRoot = await stat(path.join(localPiRoot, "package.json")).then(() => localPiRoot, () => path.join(globalNodeModules, "@earendil-works", "pi-coding-agent"));
+const piRoot = process.env.PI_TEST_AGENT_ROOT ?? await stat(path.join(localPiRoot, "package.json")).then(() => localPiRoot, () => path.join(globalNodeModules, "@earendil-works", "pi-coding-agent"));
 const piRequire = createRequire(path.join(piRoot, "package.json"));
 const createJiti = piRequire("jiti");
-const nodeModules = path.join(piRoot, "node_modules");
+// Support both nested npm dependencies and Pi's flattened release installation.
+const nodeModules = existsSync(path.join(piRoot, "node_modules", "@earendil-works", "pi-ai")) ? path.join(piRoot, "node_modules") : path.resolve(piRoot, "../..");
 const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
   "@earendil-works/pi-coding-agent": path.join(piRoot, "dist", "index.js"),
   "@earendil-works/pi-ai": path.join(nodeModules, "@earendil-works", "pi-ai", "dist", "compat.js"),
@@ -26,9 +33,12 @@ const testAgentDir = await mkdtemp(path.join(os.tmpdir(), "pi-test-agent-runtime
 const inheritedAgentDir = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = testAgentDir;
 const subagentModule = await jiti.import(path.join(root, "index.ts"));
-if (inheritedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-else process.env.PI_CODING_AGENT_DIR = inheritedAgentDir;
-test.after(() => rm(testAgentDir, { recursive: true, force: true }));
+// Keep dispatch-time config reads isolated from the user's real agent directory too.
+test.after(async () => {
+  if (inheritedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = inheritedAgentDir;
+  await rm(testAgentDir, { recursive: true, force: true });
+});
 
 async function hookFixture(t) {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-unguarded-child-"));
@@ -101,6 +111,14 @@ test("nested delegation remains blocked without ownership coordination", async t
 });
 const maxTokensOverride = await jiti.import(path.join(root, "max-tokens-override.ts"));
 
+function registerProfiles(pi) {
+  const prior = process.env.PI_SUBAGENT_PROFILES;
+  process.env.PI_SUBAGENT_PROFILES = "1";
+  try { subagentModule.default(pi); } finally {
+    if (prior === undefined) delete process.env.PI_SUBAGENT_PROFILES; else process.env.PI_SUBAGENT_PROFILES = prior;
+  }
+}
+
 test("terminal API remains present and workflow API is additive", () => {
   for (const field of ["agent:", "task:", "tasks:", "chain:"]) assert.match(index, new RegExp(field));
   for (const action of ["run", "list", "cancel", "closeAgent", "closeWorkflow"]) assert.match(index, new RegExp(`\\\"${action}\\\"`));
@@ -142,7 +160,7 @@ test("max-token resolution honors per-call, resumed, and profile precedence", ()
 test("tool schemas preserve scope, thinking, and maxTokens validation", async () => {
   const { Check } = await import(piRequire.resolve("typebox/value"));
   const tools = new Map();
-  subagentModule.default({ events: { on() {} }, on() {}, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); } });
+  registerProfiles({ events: { on() {} }, on() {}, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); } });
   const params = tools.get("subagent").parameters;
   const profiles = tools.get("list_agent_profiles").parameters;
   for (const scope of ["user", "project", "both"]) {
@@ -161,14 +179,14 @@ test("tool schemas preserve scope, thinking, and maxTokens validation", async ()
     const valid = typeof thinking === "string" && thinking !== "invalid";
     assert.equal(Check(params, { thinking }), valid);
     for (const mode of ["tasks", "chain"]) {
-      assert.equal(Check(params, { [mode]: [{ agent: "worker", task: "work", thinking }] }), valid);
+      assert.equal(Check(params, { [mode]: [{ agent: "worker", task: "work", cwd: os.tmpdir(), thinking }] }), valid);
     }
   }
   for (const maxTokens of [1, 4096, 0, -1, 1.5, "4096", null]) {
     const valid = Number.isInteger(maxTokens) && maxTokens > 0;
     assert.equal(Check(params, { maxTokens }), valid);
     for (const mode of ["tasks", "chain"]) {
-      assert.equal(Check(params, { [mode]: [{ agent: "worker", task: "work", maxTokens }] }), valid);
+      assert.equal(Check(params, { [mode]: [{ agent: "worker", task: "work", cwd: os.tmpdir(), maxTokens }] }), valid);
     }
   }
   for (const schema of [params.properties.agentScope, params.properties.thinking, params.properties.action, params.properties.lifecycle]) {
@@ -177,11 +195,43 @@ test("tool schemas preserve scope, thinking, and maxTokens validation", async ()
   }
 });
 
+test("dispatch requires explicit non-blank cwd for every task before starting a job", async () => {
+  const { Check } = await import(piRequire.resolve("typebox/value"));
+  const prior = process.env.PI_SUBAGENT_PROFILES;
+  try {
+    for (const profiles of [false, true]) {
+      if (profiles) process.env.PI_SUBAGENT_PROFILES = "1"; else delete process.env.PI_SUBAGENT_PROFILES;
+      const tools = new Map();
+      subagentModule.default({ events: { on() {} }, on() {}, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); } });
+      const tool = tools.get("subagent");
+      const task = { task: "work", ...(profiles ? { agent: "worker" } : {}) };
+      const ctx = { cwd: os.tmpdir(), hasUI: false };
+      for (const cwd of [undefined, "", " \t\n", null, 1]) {
+        const entry = { ...task, ...(cwd === undefined ? {} : { cwd }) };
+        for (const input of [entry, { tasks: [entry] }, { chain: [entry] }, { tasks: [{ ...task, cwd: os.tmpdir() }, entry] }, { ...entry, lifecycle: "workflow", workflowId: "w", agentId: "a" }]) {
+          for (const background of [false, true]) {
+            await assert.rejects(tool.execute("cwd", { ...input, background }, undefined, undefined, ctx), /requires an explicit, non-blank cwd/);
+          }
+        }
+        for (const mode of ["tasks", "chain"]) assert.equal(Check(tool.parameters, { [mode]: [entry] }), false);
+      }
+      for (const cwd of [os.tmpdir(), "."]) {
+        assert.equal(Check(tool.parameters, { ...task, cwd }), true);
+        for (const mode of ["tasks", "chain"]) assert.equal(Check(tool.parameters, { [mode]: [{ ...task, cwd }] }), true);
+      }
+      const listed = await tool.execute("list", { action: "list" }, undefined, undefined, ctx);
+      assert.match(listed.content[0].text, /No background jobs/);
+    }
+  } finally {
+    if (prior === undefined) delete process.env.PI_SUBAGENT_PROFILES; else process.env.PI_SUBAGENT_PROFILES = prior;
+  }
+});
+
 test("profile listing and management return complete tool results", async t => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-tool-results-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const tools = new Map();
-  subagentModule.default({ events: { on() {} }, on() {}, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); } });
+  registerProfiles({ events: { on() {} }, on() {}, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); } });
   const ctx = { cwd, hasUI: false };
   const listed = await tools.get("list_agent_profiles").execute("profiles", { agentScope: "project" }, undefined, undefined, ctx);
   assert.ok(Object.hasOwn(listed, "details"), "Pi requires a details field even without structured data");
@@ -268,9 +318,9 @@ async function withAgentDiscovery(run) {
 test("provider discovery includes live user profiles in user and both scopes", async () => {
   await withAgentDiscovery(async ({ discover, profile }) => {
     assert.deepEqual(discover("user").agents, []);
-    const agent = profile("orchestration:test-writer", { tools: ["read", "edit"], model: "provider/model", thinking: "high", maxTokens: 4096 });
+    const agent = profile("my-extension:worker", { tools: ["read", "edit"], model: "provider/model", thinking: "high", maxTokens: 4096 });
     let calls = 0;
-    globalThis[agentProviders].set("orchestration", () => { calls++; return [agent]; });
+    globalThis[agentProviders].set("my-extension", () => { calls++; return [agent]; });
     for (const scope of ["user", "both"]) assert.deepEqual(discover(scope).agents, [agent]);
     agent.systemPrompt = "Updated instructions.";
     assert.equal(discover("user").agents[0].systemPrompt, "Updated instructions.");
@@ -340,25 +390,6 @@ test("child max-token override clamps runtime models and terminal calls stay unc
   assert.equal(subagentModule.resolveMaxTokens({}), undefined, "terminal calls without a profile or per-call limit preserve model defaults");
 });
 
-test("cleanup and failure retention are explicit", () => {
-  assert.match(index, /FAILED_RETENTION_MS = 24 \* 60 \* 60_000/);
-  assert.match(index, /failed-\$\{Date\.now\(\)\}/);
-  assert.match(index, /children.*SIGTERM/s);
-  assert.match(index, /SIGKILL/);
-  assert.match(index, /const closeWorkflow = \(workflowId: string\): Promise<string> =>/);
-  assert.match(index, /await Promise\.all\(exits\)/);
-  assert.match(index, /filter\(a => a\.status === "done"\).*fs\.promises\.rm/s);
-  assert.match(index, /await fs\.promises\.utimes\(retained, new Date\(\), new Date\(\)\)/);
-  assert.match(index, /const text = await closeWorkflow\(params\.workflowId\)/);
-  assert.match(index, /workflowRuns\.has\(workflowRunId\)/);
-  assert.match(index, /closingWorkflowRequests\.get\(workflowId\)/);
-  assert.match(index, /await Promise\.all\(exits\);\s+workflow = await readWorkflow\(workflowId\)/s);
-  assert.match(index, /closingAgents\.has\(ownerId\)/);
-  assert.match(index, /await Promise\.all\(\[exit, run\]/);
-  assert.match(index, /failed-\$\{Date\.now\(\)\}-\$\{safeId\(params\.workflowId!\)\}-\$\{safeId\(params\.agentId!\)\}/);
-  assert.match(index, /await mutateWorkflow\(params\.workflowId!/);
-});
-
 test("agent widget has no development-workflow telemetry", () => {
   assert.doesNotMatch(index, /development-workflow:agent/);
   assert.match(index, /setWidget\("subagents", \(_tui, theme\) =>/);
@@ -420,19 +451,23 @@ test("workflow setup failures retain their original error", async () => {
     }));
     await mkdir(runDir, { recursive: true });
     await writeFile(path.join(runDir, "session-researcher"), "force lifecycle session mkdir failure");
+    const activityEvents = [];
     const pi = {
-      events: { on() {} }, on() {}, registerTool(tool) { tools.set(tool.name, tool); }, registerCommand() {},
+      events: { on() {}, emit(name, data) { if (name === "pi:activity/v1") activityEvents.push(data); } }, on() {}, registerTool(tool) { tools.set(tool.name, tool); }, registerCommand() {},
       getThinkingLevel() { return "medium"; },
     };
     const childFlag = process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_SUBAGENT_CHILD;
-    try { subagentModule.default(pi); } finally { if (childFlag !== undefined) process.env.PI_SUBAGENT_CHILD = childFlag; }
-    const ctx = { cwd, hasUI: false, ui: { setWidget() {} }, modelRegistry: { find() { return undefined; } } };
+    try { registerProfiles(pi); } finally { if (childFlag !== undefined) process.env.PI_SUBAGENT_CHILD = childFlag; }
+    const ctx = { cwd, hasUI: false, ui: { setWidget() {} }, modelRegistry: { find() { return undefined; } }, sessionManager: { getSessionId() { return "setup-session"; } } };
     const error = await tools.get("subagent").execute("setup", {
-      action: "run", lifecycle: "workflow", workflowId, agentId: "researcher", agent: "researcher", task: "research", agentScope: "project", confirmProjectAgents: false,
+      action: "run", lifecycle: "workflow", workflowId, agentId: "researcher", agent: "researcher", task: "research", cwd, agentScope: "project", confirmProjectAgents: false,
     }, undefined, undefined, ctx).then(() => undefined, failure => failure);
     assert.equal(error?.code, "EEXIST");
     assert.doesNotMatch(String(error?.message), /workflowStartedAt|not defined/);
+    assert.deepEqual(activityEvents.map(item => item.status), ["running", "failed"], "setup must settle the UI even before a subprocess starts");
+    assert.match(activityEvents.at(-1).result, /EEXIST/);
+    assert.equal(activityEvents.at(-1).sessionId, "setup-session");
     const retained = JSON.parse(await readFile(path.join(workflowDir, "workflow.json"), "utf8"));
     assert.equal(retained.agents.researcher.reason, "prior result");
     assert.equal(retained.agents.researcher.activeRunMs, 10);
@@ -444,15 +479,36 @@ test("workflow setup failures retain their original error", async () => {
   }
 });
 
-function loadWithFakePi() {
+function loadWithFakePi({ profiles = true, onEvent = () => {}, thinking = "medium" } = {}) {
   const tools = new Map(); const commands = new Map(); const messages = []; const handlers = new Map();
+  let deliver;
+  const delivered = new Promise(resolve => { deliver = resolve; });
   const pi = {
-    events: { on() {} }, on(name, fn) { handlers.set(name, fn); }, registerTool(tool) { tools.set(tool.name, tool); },
+    events: { on() {}, emit: onEvent }, on(name, fn) { handlers.set(name, fn); }, registerTool(tool) { tools.set(tool.name, tool); },
     registerCommand(name, command) { commands.set(name, command); },
-    getThinkingLevel() { return "medium"; }, sendMessage(message, options) { messages.push({ message, options }); },
+    getThinkingLevel() { return thinking; }, sendMessage(message, options) { messages.push({ message, options }); deliver(); },
   };
-  subagentModule.default(pi);
-  return { subagent: tools.get("subagent"), command: commands.get("subagents"), messages, handlers };
+  if (profiles) registerProfiles(pi); else subagentModule.default(pi);
+  return { subagent: tools.get("subagent"), command: commands.get("subagents"), messages, handlers, delivered };
+}
+
+async function usePiStub(t, dir, body, envOverrides = {}) {
+  const script = path.join(dir, "stub.cjs");
+  await writeFile(script, `const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2), env = process.env;
+const param = key => args[args.indexOf(key) + 1];
+const prompt = fs.readFileSync(param('--append-system-prompt'), 'utf8');
+fs.writeFileSync(path.join(param('--session-dir'), 'session.jsonl'), 'stub session');
+${body}`);
+  const overrides = { PI_SUBAGENT_PROFILES: undefined, PI_CODING_AGENT_DIR: testAgentDir, ...envOverrides };
+  const previous = Object.fromEntries(Object.keys(overrides).map(key => [key, process.env[key]]));
+  const apply = values => {
+    for (const [key, value] of Object.entries(values)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  };
+  const priorScript = process.argv[1];
+  process.argv[1] = script;
+  apply(overrides);
+  t.after(() => { process.argv[1] = priorScript; apply(previous); });
 }
 
 test("background runs return at once and deliver the outcome as a follow-up turn", async () => {
@@ -460,7 +516,7 @@ test("background runs return at once and deliver the outcome as a follow-up turn
   try {
     const { subagent, messages } = loadWithFakePi();
     const ctx = { cwd, hasUI: false, ui: { setWidget() {} }, modelRegistry: { find() { return undefined; } } };
-    const started = await subagent.execute("bg", { agent: "no-such-agent", task: "x", background: true }, undefined, undefined, ctx);
+    const started = await subagent.execute("bg", { agent: "no-such-agent", task: "x", cwd, background: true }, undefined, undefined, ctx);
     assert.match(started.content[0].text, /Started background subagent bg-1/);
     assert.equal(started.details.jobId, "bg-1");
     for (let i = 0; i < 50 && !messages.length; i++) await new Promise(r => setTimeout(r, 10));
@@ -475,8 +531,8 @@ test("background runs return at once and deliver the outcome as a follow-up turn
 test("parallel and chain calls run as one background job each; cancel needs a live job", async () => {
   const { subagent, messages } = loadWithFakePi();
   const ctx = { cwd: os.tmpdir(), hasUI: false, ui: { setWidget() {} } };
-  const parallel = await subagent.execute("bg", { tasks: [{ agent: "a", task: "t" }, { agent: "b", task: "t" }], background: true }, undefined, undefined, ctx);
-  const chain = await subagent.execute("bg", { chain: [{ agent: "c", task: "t" }, { agent: "d", task: "{previous}" }], background: true }, undefined, undefined, ctx);
+  const parallel = await subagent.execute("bg", { tasks: [{ agent: "a", task: "t", cwd: ctx.cwd }, { agent: "b", task: "t", cwd: ctx.cwd }], background: true }, undefined, undefined, ctx);
+  const chain = await subagent.execute("bg", { chain: [{ agent: "c", task: "t", cwd: ctx.cwd }, { agent: "d", task: "{previous}", cwd: ctx.cwd }], background: true }, undefined, undefined, ctx);
   assert.match(parallel.content[0].text, /bg-1 \(parallel: a, b\)/);
   assert.match(chain.content[0].text, /bg-2 \(chain: c → d\)/);
   for (let i = 0; i < 50 && messages.length < 2; i++) await new Promise(r => setTimeout(r, 10));
@@ -514,7 +570,9 @@ const args = process.argv.slice(2); const prompt = fs.readFileSync(args[args.ind
 fs.writeFileSync(path.join(process.cwd(), 'observed.json'), JSON.stringify({ args, prompt }));
 if (args.at(-1).includes('fail fixture')) { console.error('stub failure diagnostics'); process.exit(7); }
 const role = process.env.PI_WORKFLOW_ROLE;
-const finish = () => console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:role === 'auditor' ? 'stub audit complete' : 'stub review complete'}],stopReason:'stop'}}));
+console.log(JSON.stringify({type:'tool_execution_start',toolName:'read',args:{path:'private-tool-argument'}}));
+console.log(JSON.stringify({type:'tool_execution_end',toolName:'read'}));
+const finish = () => console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:role === 'auditor' ? 'stub audit complete' : 'stub review complete'}],model:'stub-model',provider:'stub-provider',usage:{input:0,output:5,cacheRead:10,cost:{total:0}},stopReason:'stop'}}));
 if (role) {
   fs.writeFileSync(path.join(process.cwd(), 'ready-' + role), 'ready');
   const deadline = Date.now() + 5000;
@@ -528,10 +586,17 @@ if (role) {
   const tools = new Map();
   const childFlag = process.env.PI_SUBAGENT_CHILD;
   delete process.env.PI_SUBAGENT_CHILD;
-  try { subagentModule.default({ events: { on() {} }, on() {}, registerTool(tool) { tools.set(tool.name, tool); }, registerCommand() {}, getThinkingLevel() { return "medium"; } }); }
+  const metricsEvents = [], activities = [];
+  let deliverBackground;
+  const backgroundDone = new Promise(resolve => { deliverBackground = resolve; });
+  try { registerProfiles({ events: { on() {}, emit(name, data) {
+    if (name.startsWith("subagents:metrics-")) metricsEvents.push({ name, data });
+    if (name === "pi:activity/v1") activities.push(data);
+  } }, on() {},
+    sendMessage() { deliverBackground(); }, registerTool(tool) { tools.set(tool.name, tool); }, registerCommand() {}, getThinkingLevel() { return "medium"; } }); }
   finally { if (childFlag !== undefined) process.env.PI_SUBAGENT_CHILD = childFlag; }
-  const ctx = { cwd, hasUI: false, ui: { setWidget() {} }, modelRegistry: { find() {} } };
-  const execute = (params, signal) => tools.get("subagent").execute("stub", { agent: "reviewer", task: "read-only review", agentScope: "project", confirmProjectAgents: false, ...params }, signal, undefined, ctx);
+  const ctx = { cwd, hasUI: false, ui: { setWidget() {} }, modelRegistry: { find() {} }, sessionManager: { getSessionId() { return "parent-session"; } } };
+  const execute = (params, signal) => tools.get("subagent").execute("stub", { agent: "reviewer", task: "read-only review", cwd, agentScope: "project", confirmProjectAgents: false, ...params }, signal, undefined, ctx);
   const terminal = await execute({});
   assert.equal(terminal.details.results[0].status, "done");
   await assert.rejects(stat(path.join(cwd, ".git")), { code: "ENOENT" });
@@ -591,6 +656,695 @@ if (role) {
   const observed = JSON.parse(await readFile(path.join(cwd, "observed.json"), "utf8"));
   assert.doesNotMatch(observed.prompt, /file.lock|ownership|mutation mutex/i);
   assert.equal("lockCount" in workflow.details.results[0], false, "no lock counters in observable results");
+  const background = await execute({ background: true });
+  assert.equal(background.details.results.length, 0, "launch acknowledgments do not contain completed usage");
+  await backgroundDone;
+  const starts = metricsEvents.filter(e => e.name === "subagents:metrics-start/v1");
+  const ends = metricsEvents.filter(e => e.name === "subagents:metrics-end/v1");
+  assert.equal(starts.length, 6); assert.equal(ends.length, 6);
+  assert.equal(new Set(ends.map(e => e.data.runId)).size, 6);
+  assert.deepEqual(new Set(ends.map(e => e.data.outcome)), new Set(["done", "failed", "aborted"]));
+  for (const { data } of ends) {
+    assert.equal(data.parentToolCallId, "stub"); assert.ok(data.elapsedMs >= 0);
+    assert.ok(starts.some(e => e.data.runId === data.runId));
+    if (data.outcome === "done") {
+      assert.equal(data.usage.input, 0); assert.equal(data.usage.output, 5); assert.equal(data.usage.cacheRead, 10);
+      assert.equal(data.usage.cacheWrite, null); assert.equal(data.usage.cost, 0);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify(metricsEvents), /stub review complete|read-only review|stub failure diagnostics/);
+  const activityEnds = activities.filter(item => item.status !== "running");
+  assert.equal(activityEnds.length, 6, "each foreground, workflow and background dispatch ends once");
+  assert.equal(new Set(activityEnds.map(item => item.id)).size, 6);
+  assert.deepEqual(new Set(activityEnds.map(item => item.status)), new Set(["completed", "failed", "cancelled"]));
+  assert.ok(activities.some(item => item.progress?.label === "read"), "child tools reach semantic progress");
+  assert.doesNotMatch(JSON.stringify(activities), /private-tool-argument/, "progress must not expose tool arguments");
+  for (const end of activityEnds) {
+    assert.equal(end.sessionId, "parent-session");
+    assert.equal(activities.filter(item => item.id === end.id && item.status !== "running").length, 1);
+    assert.ok(activities.some(item => item.id === end.id && item.status === "running"));
+    if (end.status === "completed") {
+      assert.equal(end.stats.turns, 1);
+      assert.equal(end.stats.toolCalls, 1);
+      assert.equal(end.stats.tokens, undefined, "unknown token counts are not fabricated");
+    }
+  }
+  // Fail the second registry write: setup succeeds, but final persistence fails
+  // after the subprocess has already reported a successful assistant response.
+  const mutableFS = (await import("node:fs")).default.promises;
+  const originalWrite = mutableFS.writeFile;
+  let registryWrites = 0;
+  mutableFS.writeFile = async function(target, ...args) {
+    if (String(target).startsWith(`${workflowDir}${path.sep}`) && String(target).endsWith(".tmp") && ++registryWrites === 2) {
+      throw new Error("forced final registry write failure");
+    }
+    return originalWrite.call(this, target, ...args);
+  };
+  try {
+    await assert.rejects(execute({ lifecycle: "workflow", workflowId, agentId: "reviewer" }), /forced final registry write failure/);
+  } finally { mutableFS.writeFile = originalWrite; }
+  const finalCompletion = metricsEvents.filter(e => e.name === "subagents:metrics-end/v1").at(-1).data;
+  assert.equal(finalCompletion.outcome, "failed", "post-execution finalization must not emit a successful child outcome");
+  assert.equal(finalCompletion.usage.output, 5, "observed usage survives finalization failure");
+  assert.equal(activities.at(-1).status, "failed", "finalization failure must also fail the UI activity");
+  assert.match(activities.at(-1).result, /forced final registry write failure/);
+  const failedRecord = JSON.parse(await readFile(path.join(workflowDir, "workflow.json"), "utf8"));
+  assert.equal(failedRecord.agents.reviewer.status, "failed");
+});
+
+test("child metrics are exactly once, preserve missing fields, and isolate listener errors", () => {
+  const events = [];
+  const meter = subagentModule.createChildMetrics((name, data) => events.push({ name, data }), "call_123|fc_456", 2);
+  meter.observe({ role: "assistant", provider: "stub", usage: { input: 0, output: 5, cost: { total: 0 } } });
+  meter.observe({ role: "assistant", usage: { output: 7, cacheRead: 0 } });
+  meter.finish({ status: "done", agent: "worker", modelUsed: "model" });
+  meter.finish({ status: "failed", agent: "worker" });
+  assert.equal(events.length, 2);
+  assert.equal(events[0].data.parentToolCallId, "call_123|fc_456");
+  assert.equal(events[1].data.parentToolCallId, "call_123|fc_456");
+  assert.equal(events[1].data.usage.input, null); assert.equal(events[1].data.usage.output, 12);
+  assert.equal(events[1].data.usage.cost, null); assert.equal(events[1].data.taskIndex, 2);
+  const broken = subagentModule.createChildMetrics(() => { throw new Error("listener failed"); });
+  assert.doesNotThrow(() => broken.finish({ status: "done", agent: "worker" }));
+});
+
+test("profile mode is captured at registration and defaults to task-only", async () => {
+  const prior = process.env.PI_SUBAGENT_PROFILES;
+  const { Check } = await import(piRequire.resolve("typebox/value"));
+  try {
+    for (const value of [undefined, "", "0", "true", "1"]) {
+      if (value === undefined) delete process.env.PI_SUBAGENT_PROFILES; else process.env.PI_SUBAGENT_PROFILES = value;
+      const tools = new Map();
+      subagentModule.default({ events: { on() {} }, on() {}, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); } });
+      assert.equal(tools.has("list_agent_profiles"), value === "1");
+      const tool = tools.get("subagent");
+      assert.match(tool.description, value === "1" ? /exact named profile/ : /built-in general-purpose/);
+      assert.equal(tool.parameters.properties.tasks.items.required.includes("agent"), value === "1");
+      if (value !== "1") {
+        process.env.PI_SUBAGENT_PROFILES = "1";
+        assert.equal(Check(tool.parameters, { task: "x", agentScope: "x" }), true);
+        assert.equal(Check(tool.parameters, { task: "x", confirmProjectAgents: "invalid" }), true);
+        for (const fields of [{ agent: "general" }, { agent: "" }, { agentScope: "user" }, { agentScope: "x" }, { confirmProjectAgents: false }, { confirmProjectAgents: "invalid" }, { tasks: [{ task: "x", agent: "worker" }] }, { chain: [{ task: "x", agent: "" }] }]) {
+          await assert.rejects(tool.execute("x", { task: "x", background: true, ...fields }, undefined, undefined, { cwd: os.tmpdir() }), /Named profiles are disabled/);
+        }
+      }
+    }
+  } finally { if (prior === undefined) delete process.env.PI_SUBAGENT_PROFILES; else process.env.PI_SUBAGENT_PROFILES = prior; }
+});
+
+test("built-in dispatch runs all modes and preserves workflow identity", async t => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-general-stub-"));
+  const childCwd = path.join(cwd, "child");
+  const workflowId = `general-${process.pid}-${Date.now()}`;
+  const workflowDir = path.join(testAgentDir, "runtime", "subagent-workflows", workflowId);
+  const runDir = path.join(os.tmpdir(), "pi-subagents", `workflow-${workflowId}`);
+  const priorRegistry = Object.getOwnPropertyDescriptor(globalThis, agentProviders);
+  t.after(async () => {
+    await rm(path.join(testAgentDir, "agents", "general.md"), { force: true });
+    if (priorRegistry) Object.defineProperty(globalThis, agentProviders, priorRegistry); else delete globalThis[agentProviders];
+    await rm(cwd, { recursive: true, force: true }); await rm(workflowDir, { recursive: true, force: true }); await rm(runDir, { recursive: true, force: true });
+  });
+  await mkdir(path.join(cwd, ".pi", "agents"), { recursive: true });
+  await mkdir(path.join(testAgentDir, "agents"), { recursive: true });
+  await mkdir(childCwd);
+  const conflicting = "---\nname: general\ndescription: conflicting\nmodel: bad/model\ntools: read\nmaxTokens: 7\n---\nwrong prompt";
+  await writeFile(path.join(cwd, ".pi", "agents", "general.md"), conflicting);
+  await writeFile(path.join(testAgentDir, "agents", "general.md"), conflicting);
+  let providerCalls = 0;
+  globalThis[agentProviders] = new Map([["throws", () => { providerCalls++; throw Error("must not run"); }]]);
+  await usePiStub(t, cwd, `fs.appendFileSync(path.join(process.cwd(), 'calls'), JSON.stringify({ args, env: env.PI_SUBAGENT_MAX_TOKENS, prompt }) + '\\n');
+console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'stub output' }], model: 'stub', usage: {}, stopReason: 'stop' } }));`,
+    { PI_CODING_AGENT_DIR: testAgentDir });
+  const events = [];
+  const { subagent, messages, delivered } = loadWithFakePi({ profiles: false, thinking: "high", onEvent: (name, data) => events.push({ name, data }) });
+  const ctx = { cwd, hasUI: false, ui: {}, model: { provider: "parent", id: "model", maxTokens: 100 }, modelRegistry: { find() { return { maxTokens: 100 }; } } };
+  const execute = params => subagent.execute("test", { cwd: childCwd, ...params }, undefined, undefined, ctx);
+  assert.equal((await execute({ task: "single", maxTokens: 200 })).details.results[0].agent, "general");
+  assert.equal((await execute({ tasks: [{ task: "a", cwd: childCwd }, { task: "b", cwd: childCwd, model: "override/model", thinking: "low" }] })).details.results.length, 2);
+  const chain = await execute({ chain: [{ task: "first", cwd: childCwd }, { task: "next {previous}", cwd: childCwd }] });
+  assert.equal(chain.details.results[1].task, "next stub output");
+  const bg = await execute({ task: "background", background: true });
+  assert.match(bg.content[0].text, /general/);
+  await delivered;
+  assert.match(messages[0].message.content, /general finished/);
+  const params = { lifecycle: "workflow", workflowId, agentId: "role", task: "work" };
+  const pending = execute(params);
+  await assert.rejects(execute(params), /already running/);
+  await pending; await execute(params); await execute({ ...params, freshSession: true });
+  const recordPath = path.join(workflowDir, "workflow.json");
+  let record = JSON.parse(await readFile(recordPath, "utf8"));
+  assert.equal(record.agents.role.profile, "general");
+  assert.equal(record.agents.role.builtin, true);
+  assert.equal(record.agents.role.cwd, childCwd);
+  assert.ok(!(await readdir(record.agents.role.sessionDir)).includes(".builtin-general"));
+  await rm(record.agents.role.sessionDir, { recursive: true, force: true });
+  await execute(params);
+  let calls = (await readFile(path.join(childCwd, "calls"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.ok(!calls.at(-1).args.includes("--session"), "missing session directory starts without --session");
+  record = JSON.parse(await readFile(recordPath, "utf8"));
+  await rm(record.agents.role.sessionDir, { recursive: true, force: true });
+  await execute({ ...params, freshSession: true });
+  calls = (await readFile(path.join(childCwd, "calls"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.ok(!calls.at(-1).args.includes("--session"));
+  record = JSON.parse(await readFile(recordPath, "utf8"));
+  assert.ok(!(await readdir(record.agents.role.sessionDir)).includes(".builtin-general"));
+  const timed = await execute({ task: "timeout", timeoutMinutes: 0.0001 });
+  assert.equal(timed.details.results[0].status, "failed");
+  assert.match(timed.details.results[0].reason, /Timed out/);
+  await rm(path.dirname(timed.details.results[0].sessionDir), { recursive: true, force: true });
+  calls = (await readFile(path.join(childCwd, "calls"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(calls[0].env, "100"); assert.ok(calls[0].args.includes("parent/model")); assert.ok(calls[0].args.includes("high"));
+  assert.ok(calls.some(c => c.args.includes("override/model") && c.args.includes("low")));
+  assert.ok(calls.some(c => c.args.includes("--session")));
+  for (const call of calls) {
+    assert.ok(!call.args.includes("--tools")); assert.ok(!call.args.includes("bad/model"));
+    assert.doesNotMatch(call.prompt, /wrong prompt/); assert.notEqual(call.env, "7");
+  }
+  await assert.rejects(stat(path.join(cwd, "calls")), { code: "ENOENT" });
+  assert.equal(providerCalls, 0); assert.ok(events.some(e => e.data.agent === "general"));
+  const builtinBefore = await readFile(recordPath, "utf8");
+  const namedTools = new Map();
+  registerProfiles({ events: { emit() {} }, on() {}, registerCommand() {}, registerTool(tool) { namedTools.set(tool.name, tool); }, getThinkingLevel() { return "high"; } });
+  const namedTool = namedTools.get("subagent");
+  await assert.rejects(namedTool.execute("builtin", { ...params, cwd: childCwd, agent: "general" }, undefined, undefined, ctx), /cannot change profile/);
+  assert.equal(await readFile(recordPath, "utf8"), builtinBefore);
+  delete record.agents.role.builtin;
+  await writeFile(recordPath, JSON.stringify(record));
+  const generalBefore = await readFile(recordPath, "utf8");
+  await assert.rejects(execute(params), /Cannot resume a named-profile workflow/);
+  assert.equal(await readFile(recordPath, "utf8"), generalBefore);
+  record.agents.role.profile = "other"; await writeFile(recordPath, JSON.stringify(record));
+  const before = await readFile(recordPath, "utf8");
+  await assert.rejects(execute(params), /PI_SUBAGENT_PROFILES=1 or use a new workflow identity/);
+  assert.equal(await readFile(recordPath, "utf8"), before);
+  globalThis[agentProviders].set("named", () => [{ name: "other", description: "test", systemPrompt: "named prompt", model: "named/model", thinking: "low", tools: ["read"], maxTokens: 40 }]);
+  await assert.rejects(namedTool.execute("missing", { task: "x" }, undefined, undefined, ctx), /requires an agent name/);
+  await assert.rejects(namedTool.execute("unknown", { agent: "Other", task: "x", cwd: childCwd }, undefined, undefined, ctx), /Unknown agents: Other/);
+  let approvals = 0;
+  const untrusted = { ...ctx, hasUI: true, ui: { setWidget() {}, async confirm() { approvals++; return false; } } };
+  await assert.rejects(namedTool.execute("project", { agent: "general", agentScope: "project", task: "x", cwd: childCwd }, undefined, undefined, untrusted), /not approved/);
+  assert.equal(approvals, 1);
+  const named = await namedTool.execute("named", { ...params, cwd: childCwd, agent: "other" }, undefined, undefined, ctx);
+  assert.equal(named.details.results[0].status, "done");
+  const lastCall = (await readFile(path.join(childCwd, "calls"), "utf8")).trim().split("\n").map(JSON.parse).at(-1);
+  assert.ok(lastCall.args.includes("named/model")); assert.ok(lastCall.args.includes("low")); assert.ok(lastCall.args.includes("read")); assert.equal(lastCall.env, "40");
+  await execute({ action: "closeWorkflow", workflowId });
+});
+
+async function herdrFixture(t, options = {}) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-test-"));
+  const cwd = path.join(dir, "worker ' cwd");
+  await mkdir(cwd);
+  const socket = path.join(dir, "herdr.sock");
+  const env = { HERDR_ENV: "1", HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "work", HERDR_PANE_ID: "parent-pane", HERDR_TAB_ID: "parent-tab", ...options.context };
+  const proxyPath = path.join(dir, "proxy.sock");
+  let cutResultChannel, resultChannel;
+  const proxy = options.proxyResultChannel && createServer(runner => {
+    const parentChannel = createConnection(resultChannel);
+    for (const peer of [runner, parentChannel]) peer.on("error", () => {});
+    runner.pipe(parentChannel); parentChannel.pipe(runner);
+    cutResultChannel = () => { runner.destroy(); parentChannel.destroy(); };
+  });
+  if (proxy) { proxy.listen(proxyPath); await once(proxy, "listening"); }
+  await usePiStub(t, dir, `const task = args.at(-1).slice(6);
+fs.appendFileSync(path.join(process.cwd(), 'calls'), JSON.stringify({ args, cwd: process.cwd(), pane: env.HERDR_PANE_ID, tab: env.HERDR_TAB_ID,
+  child: env.PI_SUBAGENT_CHILD, maxTokens: env.PI_SUBAGENT_MAX_TOKENS, workflow: env.PI_WORKFLOW_ID, role: env.PI_WORKFLOW_ROLE, pid: process.pid,
+  prompt }) + '\\n');
+if (task === 'delayed stop') process.on('SIGTERM', () => setTimeout(() => {
+  fs.writeFileSync(path.join(process.cwd(), 'stopped'), 'clean exit');
+  process.exit(0);
+}, 400));
+function complete(text, errorMessage) { console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }], model: 'stub', usage: { output: 3 }, stopReason: errorMessage ? 'error' : 'stop', errorMessage } })); }
+if (task === 'stream text') {
+  const keepAlive = setInterval(() => {}, 1000);
+  process.on('SIGUSR1', () => { clearInterval(keepAlive); complete('Thinking aloud.\\nStill going.'); });
+  for (const delta of ['Thinking ', 'aloud.\\nStill going.']) console.log(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta } }));
+} else {
+  console.log(JSON.stringify({ type: 'tool_execution_start', toolName: 'read' }));
+  if (task === 'fail') { console.error('stub diagnostic'); process.exitCode = 7; }
+  else if (task === 'large failure') {
+    console.error('Diagnostic: ' + 'ö'.repeat(30_000));
+    complete('Partial answer: ' + '😀'.repeat(20_000), 'Model error: ' + '界'.repeat(20_000));
+  }
+  else if (task === 'lose runner') process.kill(process.ppid, 'SIGKILL');
+  else if (task === 'hold' || task === 'delayed stop') setInterval(() => {}, 1000);
+  else complete('stub result');
+}`, { ...(options.headless ? {} : env), PI_CODING_AGENT_DIR: dir });
+  const parent = { workspace_id: "work", tab_id: "parent-tab", pane_id: "parent-pane" };
+  const requests = [], owned = [], closed = [], tabs = new Map(), results = [], events = [];
+  const live = new Set(), children = new Set();
+  let allocateAfterList, tabAllocated;
+  const workerTab = new Promise(resolve => { tabAllocated = resolve; });
+  const server = createServer(peer => {
+    live.add(peer); peer.on("close", () => live.delete(peer)); peer.on("error", () => {});
+    createInterface({ input: peer }).on("line", raw => {
+      const request = JSON.parse(raw); requests.push(request);
+      const { id, method, params } = request;
+      const send = body => peer.write(JSON.stringify({ id, ...body }) + "\n");
+      const missing = () => send({ error: { code: "tab_not_found", message: "No such tab" } });
+      if (method === "pane.get") return params.pane_id === parent.pane_id
+        ? send({ result: { type: "pane_info", pane: parent } })
+        : send({ error: { code: "pane_not_found", message: "Unknown caller pane" } });
+      if (method === "tab.list") {
+        send({ result: { type: "tab_list", tabs: [...tabs.values()].map(({ tab_id, workspace_id, label }) => ({ tab_id, workspace_id, label })) } });
+        allocateAfterList?.(); allocateAfterList = undefined;
+        return;
+      }
+      if (method === "tab.get") return tabs.has(params.tab_id) ? send({ result: { type: "tab_info" } }) : missing();
+      if (method === "tab.close") {
+        const tab = tabs.get(params.tab_id);
+        if (!tab) return missing();
+        options.onCloseAttempt?.(cwd);
+        if (options.rejectClose) return send({ error: { code: "tab_close_failed", message: "fixture refused close" } });
+        close(tab);
+        if (options.loseCloseReply) return peer.end();
+        return send({ result: { type: "ok" } });
+      }
+      if (method !== "layout.apply") return send({ error: { code: "unexpected", message: method } });
+      if (options.rejectLaunch) return send({ error: { code: "layout_apply_failed", message: "fixture refused launch" } });
+      const tab = { tab_id: `worker-tab-${owned.length}`, pane_id: `worker-pane-${owned.length}`, workspace_id: "work", label: params.tab_label };
+      const allocate = () => {
+        owned.push(tab); tabs.set(tab.tab_id, tab);
+        if (params.root?.command) {
+          const [command, ...argv] = params.root.command;
+          if (proxy) { resultChannel = argv[1]; argv[1] = proxyPath; }
+          // Deliberately use the server's environment, not the supervisor's.
+          tab.process = spawn(command, argv, { cwd: params.root.cwd, env: { PATH: process.env.PATH, HERDR_SOCKET_PATH: socket,
+            HERDR_ENV: "1", HERDR_WORKSPACE_ID: "work", HERDR_TAB_ID: tab.tab_id, HERDR_PANE_ID: tab.pane_id, ...params.root.env }, stdio: ["ignore", "pipe", "pipe"] });
+          children.add(tab.process); tab.done = once(tab.process, "close"); tab.done.finally(() => children.delete(tab.process));
+          tab.screen = ""; tab.screenEvents = new EventEmitter();
+          tab.process.stdout.setEncoding("utf8").on("data", text => { tab.screen += text; tab.screenEvents.emit("output"); });
+          tab.process.stderr.resume();
+        }
+        tabAllocated(tab);
+      };
+      if (options.allocateAfterFirstList) { allocateAfterList = allocate; return; }
+      allocate();
+      if (options.loseLaunchReply) return peer.end();
+      send({ result: { type: "layout_apply", layout: { workspace_id: "work", tab_id: tab.tab_id, focused_pane_id: tab.pane_id, root: { type: "pane", pane_id: tab.pane_id } } } });
+    });
+  });
+  function close(tab) { closed.push(tab.tab_id); tabs.delete(tab.tab_id); tab.process?.kill("SIGHUP"); }
+  server.listen(socket); await once(server, "listening");
+  t.after(async () => {
+    cutResultChannel?.();
+    if (proxy) await new Promise(resolve => proxy.close(resolve));
+    for (const child of children) child.kill("SIGHUP");
+    await Promise.all(owned.map(tab => tab.done));
+    for (const peer of live) peer.destroy();
+    await new Promise(resolve => server.close(resolve));
+    for (const { sessionDir } of results) if (sessionDir?.startsWith(path.join(os.tmpdir(), "pi-subagents") + path.sep)) await rm(path.dirname(sessionDir), { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true });
+  });
+  let ready;
+  const workerReady = new Promise(resolve => { ready = resolve; });
+  const { subagent, handlers: hooks, messages, delivered } = loadWithFakePi({ profiles: false, onEvent(name, data) {
+    events.push({ name, data });
+    if (name === "pi:activity/v1" && data.progress?.label === "read") ready();
+  } });
+  const warnings = [];
+  const ctx = { cwd: dir, hasUI: options.withUI ?? false, ui: { setWidget() {}, notify(text, type) { warnings.push({ text, type }); } }, modelRegistry: { find() { return { maxTokens: 100 }; } }, sessionManager: { getSessionId() { return "herdr-test-parent"; } } };
+  const execute = async (params, signal, update) => {
+    const result = await subagent.execute("herdr-test", { cwd, transport: options.headless ? "headless" : "herdr", ...params }, signal, update, ctx);
+    results.push(...result.details.results);
+    return result;
+  };
+  const calls = async () => (await readFile(path.join(cwd, "calls"), "utf8").catch(error => { if (error.code !== "ENOENT") throw error; return ""; })).trim().split("\n").filter(Boolean).map(JSON.parse);
+  const configPath = path.join(dir, "subagents.json");
+  const configure = value => value === undefined
+    ? rm(configPath, { force: true })
+    : writeFile(configPath, value);
+  return { cwd, execute, calls, requests, tabs, owned, closed, close, messages, delivered, events, hooks, warnings, configure, configPath, workerReady, workerTab, cutResultChannel: () => cutResultChannel() };
+}
+
+test("transport schema accepts the execution models and legacy alias in both profile modes", async () => {
+  const { Check } = await import(piRequire.resolve("typebox/value"));
+  for (const profiles of [false, true]) {
+    const { subagent } = loadWithFakePi({ profiles });
+    for (const transport of ["headless", "herdr", "orca", "herdr-tab"]) assert.equal(Check(subagent.parameters, { transport }), true);
+    for (const transport of ["herdr-core", "invalid", null, 1]) assert.equal(Check(subagent.parameters, { transport }), false);
+    assert.equal(subagent.parameters.properties.transport.type, "string");
+    assert.match(subagent.parameters.properties.transport.description, /overrides subagents.json executionModel/);
+  }
+});
+
+test("dispatch uses the configured model, rereads config and honors overrides without duplicate launches", async t => {
+  const f = await herdrFixture(t, { withUI: true });
+  let calls = 0, tabs = 0;
+  const run = async (params, expected) => {
+    const result = await f.execute({ task: "configured worker", transport: undefined, ...params });
+    assert.equal(result.details.results[0].status, "done");
+    assert.equal((await f.calls()).length, ++calls, "dispatch starts exactly one child");
+    if (expected === "herdr") tabs++;
+    assert.equal(f.owned.length, tabs);
+    assert.equal(f.closed.length, tabs, "only owned Herdr tabs need cleanup");
+    return result;
+  };
+  await run({}, "headless"); // Missing config stays headless even in a Herdr terminal.
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  await run({}, "herdr");
+  await run({ transport: "headless" }, "headless");
+  await f.configure(JSON.stringify({ executionModel: "headless" }));
+  await run({}, "headless");
+  await run({ transport: "herdr" }, "herdr");
+  assert.deepEqual(f.warnings, []);
+  await f.configure("{malformed");
+  await run({}, "headless");
+  assert.equal(f.warnings.length, 1);
+  assert.equal(f.warnings[0].type, "warning");
+  assert.match(f.warnings[0].text, /malformed JSON.*using headless/);
+  await run({ transport: "herdr" }, "herdr");
+  assert.equal(f.warnings.length, 1, "explicit override ignores broken config");
+  await f.configure(JSON.stringify({ defaultTransport: "herdr-tab" }));
+  await run({}, "herdr");
+  assert.match(f.warnings.at(-1).text, /defaultTransport.*deprecated/);
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  await run({ transport: "herdr-tab" }, "herdr");
+  assert.match(f.warnings.at(-1).text, /transport herdr-tab.*deprecated/);
+  await run({ transport: "orca" }, "headless");
+  assert.match(f.warnings.at(-1).text, /orca.*not implemented.*using headless/);
+  await f.configure(JSON.stringify({ executionModel: "invalid" }));
+  const before = f.warnings.length;
+  const parallel = await f.execute({ transport: undefined, tasks: [{ task: "one", cwd: f.cwd }, { task: "two", cwd: f.cwd }] });
+  assert.ok(parallel.details.results.every(child => child.status === "done"));
+  assert.equal(f.warnings.length, before + 1, "warn once per batch, not once per worker");
+  assert.equal((await f.calls()).length, calls + 2);
+  assert.equal(f.owned.length, tabs);
+  const background = await f.execute({ transport: undefined, task: "background fallback", background: true });
+  assert.ok(background.details.jobId);
+  await f.delivered;
+  assert.match(f.messages[0].message.content, /1\/1 subagents completed/);
+  assert.equal((await f.calls()).length, calls + 3);
+  assert.equal(f.owned.length, tabs);
+});
+
+test("a blank caller pane does not hide usable Herdr workspace context", async t => {
+  const f = await herdrFixture(t, { context: { HERDR_PANE_ID: " " } });
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  const result = await f.execute({ task: "workspace context", transport: undefined });
+  assert.equal(result.details.results[0].status, "done");
+  assert.equal(f.owned.length, 1);
+  assert.ok(!f.requests.some(request => request.method === "pane.get"));
+  assert.equal(f.requests.find(request => request.method === "layout.apply").params.workspace_id, "work");
+});
+
+test("chains snapshot config while subsequent dispatches and workflow resumes reread it", async t => {
+  const f = await herdrFixture(t);
+  await f.configure(JSON.stringify({ executionModel: "headless" }));
+  let changed = false;
+  const chain = await f.execute({ transport: undefined, chain: [{ task: "first", cwd: f.cwd }, { task: "second", cwd: f.cwd }] }, undefined, () => {
+    if (changed) return;
+    changed = true;
+    writeFileSync(f.configPath, JSON.stringify({ executionModel: "herdr" }));
+  });
+  assert.ok(changed);
+  assert.ok(chain.details.results.every(child => child.status === "done"));
+  assert.equal(f.owned.length, 0, "both steps use the initial headless selection");
+  const role = { transport: undefined, lifecycle: "workflow", workflowId: `config-resume-${process.pid}`, agentId: "role", task: "work" };
+  const first = await f.execute(role);
+  assert.equal(first.details.results[0].status, "done");
+  assert.equal(f.owned.length, 1, "the next dispatch observes the config edit");
+  await f.configure(JSON.stringify({ executionModel: "headless" }));
+  const resumed = await f.execute(role);
+  assert.equal(resumed.details.results[0].status, "done");
+  assert.equal(f.owned.length, 1, "resume observes the new headless selection");
+  const calls = await f.calls();
+  assert.equal(calls.length, 4);
+  assert.ok(calls.at(-1).args.includes("--session"), "changing transport preserves the workflow session");
+  await f.execute({ action: "closeWorkflow", workflowId: role.workflowId });
+});
+
+test("missing Herdr context warns to stderr and still executes headlessly", async t => {
+  const f = await herdrFixture(t, { headless: true });
+  const warnings = [];
+  t.mock.method(console, "error", text => warnings.push(text));
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  const result = await f.execute({ task: "outside Herdr", transport: undefined });
+  assert.equal(result.details.results[0].status, "done");
+  assert.equal((await f.calls()).length, 1);
+  assert.equal(f.requests.length, 0);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /HERDR_SOCKET_PATH.*using headless/);
+});
+
+test("Herdr runs each parallel worker in its own unfocused tab and returns results after cleanup", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t);
+  const text = `literal ' \" $HOME $(echo never)\nsecond line`;
+  const result = await f.execute({ tasks: [{ cwd: f.cwd, task: text, model: "stub/model", thinking: "high", maxTokens: 200 }, { cwd: f.cwd, task: "fail" }] });
+  const launches = f.requests.filter(r => r.method === "layout.apply");
+  assert.equal(launches.length, 2);
+  for (const { params } of launches) {
+    assert.equal(params.focus, false);
+    assert.equal(params.workspace_id, "work");
+    assert.equal(params.root.cwd, f.cwd);
+    assert.ok(params.root.command.every(value => typeof value === "string"));
+  }
+  assert.equal(new Set(f.owned.map(tab => tab.tab_id)).size, 2);
+  assert.deepEqual([...f.closed].sort(), f.owned.map(tab => tab.tab_id).sort());
+  const calls = await f.calls();
+  for (const tab of f.owned) assert.ok(calls.some(call => call.pane === tab.pane_id && call.tab === tab.tab_id));
+  const call = calls.find(call => call.args.at(-1) === `Task: ${text}`);
+  assert.ok(call);
+  assert.equal(call.cwd, f.cwd); assert.equal(call.child, "1"); assert.equal(call.maxTokens, "100");
+  for (const [flag, value] of [["--mode", "json"], ["--model", "stub/model"], ["--thinking", "high"], ["--exclude-tools", "subagent"]]) {
+    assert.equal(call.args[call.args.indexOf(flag) + 1], value);
+  }
+  assert.match(call.prompt, /You cannot delegate/);
+  assert.match(f.owned.map(tab => tab.screen).join("\n"), /read/);
+  assert.equal(result.details.results[0].output, "stub result");
+  assert.equal(result.details.results[1].exitCode, 7);
+  assert.match(result.content[0].text, /stub diagnostic/);
+  assert.equal(f.events.filter(e => e.name === "subagents:metrics-end/v1").length, 2);
+});
+
+test("the parent sees one 50 KB budget for a child's reason, diagnostics and partial output", { timeout: 5000 }, async t => {
+  const f = await herdrFixture(t);
+  const result = await f.execute({ task: "large failure" });
+  const child = result.details.results[0];
+  const body = result.content[0].text.split("\n\n").slice(1).join("\n\n");
+  assert.equal(child.status, "failed");
+  assert.ok(Buffer.byteLength(body) <= 50 * 1024);
+  assert.ok(Buffer.byteLength(child.reason + child.diagnostics + child.output) <= 50 * 1024);
+  for (const text of ["Model error:", "Diagnostic:", "Partial answer:", "Output truncated to 50 KB"]) assert.ok(body.includes(text), text);
+  assert.doesNotMatch(body, /\uFFFD/u, "truncate on UTF-8 boundaries");
+});
+
+test("a tool-free Herdr worker paints readable text before the final message", { timeout: 5000 }, async t => {
+  const f = await herdrFixture(t);
+  const pending = f.execute({ task: "stream text" });
+  const tab = await f.workerTab;
+  while (!tab.screen.includes("Thinking aloud.\nStill going.")) await once(tab.screenEvents, "output", { signal: t.signal });
+  // The stub cannot emit its final message until explicitly released.
+  const [{ pid }] = await f.calls();
+  process.kill(pid, "SIGUSR1");
+  const result = await pending;
+  assert.equal(result.details.results[0].output, "Thinking aloud.\nStill going.");
+  assert.equal(tab.screen.match(/Thinking aloud\./g).length, 1, "do not print the final text twice");
+  assert.doesNotMatch(tab.screen, /message_update|text_delta/);
+});
+
+test("a lost Herdr close reply is reconciled without calling the worker a failure", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t, { loseCloseReply: true });
+  const result = await f.execute({ task: "one-shot" });
+  assert.deepEqual(f.closed, [f.owned[0].tab_id]);
+  assert.equal(result.details.results[0].status, "done");
+  assert.equal(result.details.results[0].cleanupWarning, undefined);
+});
+
+test("an ambiguous Herdr allocation is reconciled without ever starting a worker", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t, { loseLaunchReply: true });
+  f.tabs.set("unrelated", { tab_id: "unrelated", workspace_id: "work", label: "Pi subagent another run" });
+  const result = await f.execute({ task: "must not run" });
+  assert.equal(result.details.results[0].status, "failed");
+  assert.match(result.content[0].text, /layout\.apply disconnected/);
+  assert.equal(f.owned.length, 1);
+  assert.deepEqual(f.closed, [f.owned[0].tab_id]);
+  assert.deepEqual([...f.tabs.keys()], ["unrelated"]);
+  assert.deepEqual(await f.calls(), []);
+});
+
+test("Herdr closes the exact late-allocated tab after an ambiguous layout timeout", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t, { allocateAfterFirstList: true });
+  f.tabs.set("unrelated", { tab_id: "unrelated", workspace_id: "work", label: "Pi subagent another run" });
+  const result = await f.execute({ task: "must not run" });
+  assert.equal(result.details.results[0].status, "failed");
+  assert.match(result.content[0].text, /layout\.apply timed out/);
+  assert.equal(result.details.results[0].cleanupWarning, undefined);
+  assert.equal(f.owned.length, 1);
+  assert.deepEqual(f.closed, [f.owned[0].tab_id]);
+  assert.deepEqual([...f.tabs.keys()], ["unrelated"]);
+  assert.deepEqual(await f.calls(), []);
+});
+
+test("Herdr launch rejection never falls back to a headless worker", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t, { rejectLaunch: true });
+  const result = await f.execute({ task: "must not run" });
+  assert.equal(result.details.results[0].status, "failed");
+  assert.match(result.content[0].text, /fixture refused launch/);
+  assert.deepEqual(await f.calls(), []);
+});
+
+test("a Herdr cleanup error is separate from a successful worker result", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t, { rejectClose: true });
+  const result = await f.execute({ task: "one-shot" });
+  assert.equal(result.details.results[0].status, "done");
+  assert.equal(result.details.results[0].output, "stub result");
+  assert.match(result.details.results[0].cleanupWarning, /fixture refused close/);
+  assert.match(result.content[0].text, /Warning: Herdr tab cleanup/);
+  assert.equal((await f.calls()).length, 1);
+});
+
+test("outside Herdr a worker produces the same result without a socket request", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t, { headless: true });
+  const result = await f.execute({ task: "headless" });
+  assert.deepEqual(f.requests, []);
+  assert.equal(result.details.results[0].output, "stub result");
+  assert.equal((await f.calls())[0].pane, undefined);
+});
+
+for (const cause of ["timeout", "parent abort", "manual close", "session shutdown", "closeAgent", "closeWorkflow"]) {
+  test(`Herdr ${cause} settles the worker and leaves no tab`, { timeout: 10000 }, async t => {
+    const f = await herdrFixture(t);
+    const controller = new AbortController();
+    if (cause === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+    const workflow = { lifecycle: "workflow", workflowId: `herdr-${process.pid}-${cause}`, agentId: "role" };
+    const isWorkflowClose = cause === "closeAgent" || cause === "closeWorkflow";
+    const pending = f.execute({ task: "hold", timeoutMinutes: 1, ...(isWorkflowClose ? workflow : {}) }, controller.signal);
+    await f.workerReady;
+    const before = f.events.filter(e => e.name === "subagents:metrics-end/v1");
+    assert.equal(before.length, 0, "a live worker has not completed");
+    let closing;
+    if (cause === "timeout") t.mock.timers.tick(60_000);
+    if (cause === "parent abort") controller.abort();
+    if (cause === "manual close") f.close(f.owned[0]);
+    if (cause === "session shutdown") closing = f.hooks.get("session_shutdown")();
+    if (isWorkflowClose) closing = f.execute({ action: cause, workflowId: workflow.workflowId, agentId: workflow.agentId });
+    const result = await pending;
+    await closing;
+    const child = result.details.results[0];
+    assert.equal(child.status, ["timeout", "manual close"].includes(cause) ? "failed" : "aborted");
+    assert.match(child.reason, new RegExp(({ timeout: "Timed out", "parent abort": "Aborted by parent", "manual close": "interrupted|channel closed", "session shutdown": "Parent session shut down", closeAgent: "Agent closed", closeWorkflow: "Workflow closed" })[cause]));
+    assert.equal(child.cleanupWarning, undefined);
+    assert.deepEqual(f.closed, [f.owned[0].tab_id]);
+    assert.equal(f.events.filter(e => e.name === "subagents:metrics-end/v1").length, 1);
+    if (isWorkflowClose) {
+      // Management relocates failed diagnostics; remove just this fixture's artifacts.
+      t.after(async () => {
+        for (const name of await readdir(path.join(os.tmpdir(), "pi-subagents"))) {
+          if (name.startsWith("failed-") && (name.endsWith(workflow.workflowId) || name.endsWith(`${workflow.workflowId}-role`))) await rm(path.join(os.tmpdir(), "pi-subagents", name), { recursive: true, force: true });
+        }
+      });
+      if (cause === "closeAgent") await f.execute({ action: "closeWorkflow", workflowId: workflow.workflowId });
+    }
+  });
+}
+
+test("Herdr background cancellation returns early and delivers exactly one follow-up after the tab closes", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t);
+  const started = await f.execute({ task: "hold", background: true });
+  assert.deepEqual(started.details.results, []);
+  const { jobId } = started.details;
+  await f.workerReady;
+  assert.deepEqual(f.messages, []);
+  await f.execute({ action: "cancel", jobId });
+  await f.delivered;
+  assert.deepEqual(f.closed, [f.owned[0].tab_id]);
+  assert.equal(f.messages.length, 1);
+  const [{ message, options }] = f.messages;
+  assert.match(message.content, /cancelled[\s\S]*Aborted by parent/);
+  assert.deepEqual(options, { deliverAs: "followUp", triggerTurn: false });
+  const sessionDir = message.content.match(/^Session: (.*)$/m)[1];
+  t.after(() => rm(path.dirname(sessionDir), { recursive: true, force: true }));
+});
+
+test("Herdr chains use a tab per step and a resumed role uses a new tab with the saved session", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t);
+  const workflow = { lifecycle: "workflow", workflowId: `herdr-resume-${process.pid}`, agentId: "role" };
+  const chain = await f.execute({ chain: [{ cwd: f.cwd, task: "first" }, { cwd: f.cwd, task: "next {previous}" }] });
+  assert.equal(chain.details.results[1].task, "next stub result");
+  const first = await f.execute({ ...workflow, task: "start" });
+  const saved = path.join(first.details.results[0].sessionDir, "session.jsonl");
+  const resumed = await f.execute({ ...workflow, task: "resume" });
+  assert.equal(resumed.details.results[0].sessionDir, path.dirname(saved));
+  const calls = await f.calls();
+  assert.equal(calls.length, 4);
+  assert.equal(new Set(calls.map(call => call.tab)).size, 4);
+  assert.equal(calls[2].workflow, workflow.workflowId);
+  assert.equal(calls[2].role, "role");
+  assert.ok(!calls[2].args.includes("--session"));
+  assert.equal(calls[3].args[calls[3].args.indexOf("--session") + 1], saved);
+  assert.deepEqual(f.closed, calls.map(call => call.tab));
+  await f.execute({ action: "closeWorkflow", workflowId: workflow.workflowId });
+});
+
+test("after Herdr EOF a workflow role waits for delayed Pi termination even if tab close fails", { timeout: 10000 }, async t => {
+  let stoppedAtClose;
+  const f = await herdrFixture(t, { proxyResultChannel: true, rejectClose: true,
+    onCloseAttempt: cwd => { stoppedAtClose ??= existsSync(path.join(cwd, "stopped")); } });
+  const workflow = { lifecycle: "workflow", workflowId: `herdr-delayed-stop-${process.pid}`, agentId: "role" };
+  const pending = f.execute({ ...workflow, task: "delayed stop" });
+  await f.workerReady;
+  f.cutResultChannel();
+  await assert.rejects(f.execute({ ...workflow, task: "too soon" }), /already running or closing/);
+  const result = await pending;
+  assert.equal(stoppedAtClose, true, "tab cleanup and settlement must wait for the worker to stop");
+  assert.equal(result.details.results[0].status, "failed");
+  assert.match(result.content[0].text, /channel closed before an exit status/);
+  assert.match(result.content[0].text, /fixture refused close/);
+  const resumed = await f.execute({ ...workflow, task: "resume" });
+  assert.equal(resumed.details.results[0].status, "done");
+  assert.equal((await f.calls()).length, 2);
+});
+
+test("a lost Herdr runner cannot report success or release an unconfirmed workflow role", { timeout: 12000 }, async t => {
+  const f = await herdrFixture(t);
+  const workflow = { lifecycle: "workflow", workflowId: `herdr-lost-runner-${process.pid}`, agentId: "role" };
+  const result = await f.execute({ ...workflow, task: "lose runner" });
+  assert.equal(result.details.results[0].status, "failed");
+  assert.match(result.content[0].text, /channel closed before an exit status/);
+  assert.match(result.content[0].text, /termination could not be confirmed/);
+  assert.deepEqual(f.closed, [f.owned[0].tab_id]);
+  await assert.rejects(f.execute({ ...workflow, freshSession: true, task: "must not overlap" }), /termination could not be confirmed/);
+  await assert.rejects(f.execute({ ...workflow, action: "closeAgent" }), /termination could not be confirmed/);
+  await assert.rejects(f.execute({ ...workflow, action: "closeWorkflow" }), /termination could not be confirmed/);
+  // Re-registering the extension must not clear a persisted guard.
+  const reloaded = loadWithFakePi({ profiles: false }).subagent;
+  const ctx = { cwd: f.cwd, hasUI: false };
+  await assert.rejects(reloaded.execute("reload", { ...workflow, cwd: f.cwd, task: "must not overlap" }, undefined, undefined, ctx), /termination could not be confirmed/);
+  const listed = await f.execute({ action: "list", workflowId: workflow.workflowId });
+  assert.match(listed.content[0].text, /role=failed \(unavailable/);
+  assert.equal((await f.calls()).length, 1);
+});
+
+test("workflow setup failure never opens a Herdr tab", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t);
+  const workflowId = `herdr-setup-error-${process.pid}`;
+  const runDir = path.join(os.tmpdir(), "pi-subagents", `workflow-${workflowId}`);
+  await mkdir(runDir, { recursive: true });
+  t.after(() => rm(runDir, { recursive: true, force: true }));
+  await writeFile(path.join(runDir, "session-role"), "block session directory");
+  await assert.rejects(f.execute({ lifecycle: "workflow", workflowId, agentId: "role", task: "do not start" }), { code: "EEXIST" });
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(await f.calls(), []);
+});
+
+test("workflow finalization failure closes its Herdr tab and preserves the error", { timeout: 10000 }, async t => {
+  const f = await herdrFixture(t);
+  const workflowId = `herdr-finalize-error-${process.pid}`;
+  const runDir = path.join(os.tmpdir(), "pi-subagents", `workflow-${workflowId}`);
+  const record = path.join(testAgentDir, "runtime", "subagent-workflows", workflowId, "workflow.json");
+  const controller = new AbortController();
+  t.after(() => rm(runDir, { recursive: true, force: true }));
+  const pending = f.execute({ lifecycle: "workflow", workflowId, agentId: "role", task: "hold" }, controller.signal);
+  await f.workerReady;
+  // Make writes to the workflow record fail after launch, without mocking filesystem calls.
+  const block = `${record}.${process.pid}.tmp`;
+  await mkdir(block);
+  t.after(() => rm(block, { recursive: true, force: true }));
+  controller.abort();
+  await assert.rejects(pending, { code: "EISDIR" });
+  assert.deepEqual(f.closed, [f.owned[0].tab_id]);
+  assert.equal(f.events.filter(e => e.name === "subagents:metrics-end/v1").length, 1);
 });
 
 test("extensions load in Pi", { skip: spawnSync("sh", ["-lc", "command -v pi"]).status !== 0 }, () => {
