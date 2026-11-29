@@ -10,7 +10,8 @@ import { Type, type Static } from "typebox";
 import { discoverAgents, type AgentConfig, type AgentScope } from "./agents.ts";
 import { renderAgentGrid, type AgentCard } from "./widget-layout.ts";
 import { createAgentActivity } from "./activity.ts";
-import { HerdrDispatch, inHerdr, type WorkerInvocation, type WorkerOutput } from "./herdr-transport.ts";
+import { HerdrDispatch, type WorkerInvocation, type WorkerOutput } from "./herdr-transport.ts";
+import { loadExecutionModel, TRANSPORTS } from "./execution-model.ts";
 import { workerStop } from "./worker-stop.mjs";
 
 const MAX_TASKS = 8;
@@ -131,6 +132,7 @@ const paramsSchema = (profiles: boolean) => Type.Object({
   model: Type.Optional(Type.String({ description: "Optional model override for single mode" })),
   thinking: Type.Optional(Type.Enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, { type: "string", description: "Optional thinking-level override for single mode" })),
   maxTokens: Type.Optional(Type.Integer({ minimum: 1, description: "Optional maximum output tokens override" })),
+  transport: Type.Optional(Type.Enum(TRANSPORTS, { type: "string", description: "Execution model for all workers in this call; overrides subagents.json executionModel. headless (default), herdr, or reserved orca (warns and uses headless). herdr-tab is a deprecated auto-detect alias. Missing Herdr context warns and uses headless." })),
   background: Type.Optional(Type.Boolean({ description: "Return immediately and deliver the result later as one follow-up message; works for single, tasks, and chain" })),
   jobId: Type.Optional(Type.String({ description: "Background job id for action cancel" })),
   freshSession: Type.Optional(Type.Boolean({ description: "Start a fresh workflow child context instead of resuming its prior session" })),
@@ -375,6 +377,8 @@ export default function (pi: ExtensionAPI) {
         const ok = await ctx.ui.confirm("Run project-local agents?", `${project.map(a => a.name).join(", ")}\n${discovery.projectAgentsDir}\n\nThese prompts are repository-controlled.`);
         if (!ok) throw new Error("Project-local agents were not approved");
       }
+      const execution = loadExecutionModel(path.join(getAgentDir(), "subagents.json"), { transport: params.transport, env: process.env });
+      for (const warning of execution.warnings) warn(ctx, warning);
       const workflowRunId = workflowLifecycle ? `${safeId(params.workflowId!)}:${safeId(params.agentId!)}` : undefined;
       let releaseWorkflowRun: (() => void) | undefined;
       if (workflowRunId) {
@@ -501,7 +505,7 @@ export default function (pi: ExtensionAPI) {
         else if (workflowLifecycle && closingAgents.has(id)) stop("Agent closed");
         if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
         try {
-          if (inHerdr(env)) {
+          if (execution.executionModel === "herdr") {
             herdr = new HerdrDispatch(env);
             exitCode = await herdr.run(invocation, controller.signal, outputStream);
           } else exitCode = await runHeadless(invocation, controller.signal, outputStream);
@@ -674,7 +678,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "subagent", label: "Subagent",
-    description: `${profiles ? "Delegate to an exact named profile; use list_agent_profiles for discovery." : "Delegate a task to the built-in general-purpose agent; no profile is needed."} Default to single mode. Use tasks only when parallel execution is explicitly requested. Child sessions use normal Pi context and compaction rules, are removed on success, and retained for 24 hours on failure. Maximum ${MAX_TASKS} tasks, ${MAX_CONCURRENCY} concurrent, 30 minute default timeout.`,
+    description: `${profiles ? "Delegate to an exact named profile; use list_agent_profiles for discovery." : "Delegate a task to the built-in general-purpose agent; no profile is needed."} Default to single mode. Use tasks only when parallel execution is explicitly requested. Child sessions use normal Pi context and compaction rules, are removed on success, and retained for 24 hours on failure. Maximum ${MAX_TASKS} tasks, ${MAX_CONCURRENCY} concurrent, 30 minute default timeout. Execution defaults to headless; subagents.json executionModel or per-call transport selects headless, herdr, or reserved orca (headless fallback).`,
     promptSnippet: "Delegate isolated tasks to one or more subagents",
     promptGuidelines: [
       profiles ? "Use list_agent_profiles to discover exact profile names for subagent." : "Use subagent with a task alone; it runs the built-in general-purpose agent.",

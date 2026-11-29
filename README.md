@@ -40,11 +40,40 @@ You can also manage them yourself without asking the agent: `/subagents` lists r
 
 Background runs need a long-lived session (interactive or RPC). In print mode (`-p`) Pi exits when the parent finishes its turn, which kills the child. Ending the session cancels all background jobs. The main agent's own edits are not covered by the file guard, so a background child and the parent can touch the same file.
 
+### Choose a transport
+
+Set the execution model in `subagents.json` inside Pi's agent directory (`getAgentDir()`, normally `~/.pi/agent/`; respects `PI_CODING_AGENT_DIR` / `--agent-dir`):
+
+```json
+{ "executionModel": "herdr" }
+```
+
+| `executionModel` | Behavior |
+| --- | --- |
+| `headless` | Default. Run a JSON-mode Pi child process without a visible worker tab, even inside Herdr. |
+| `herdr` | Run in a temporary tab using the inherited Herdr caller context. Requires a local absolute `HERDR_SOCKET_PATH` and a non-blank `HERDR_PANE_ID` or `HERDR_WORKSPACE_ID` on a non-Windows host. Missing context warns and falls back to headless. |
+| `orca` | Accepted and reserved for a follow-up implementation. Currently warns and falls back to headless. |
+
+Herdr Core is not supported; `herdr-core` is not an accepted value.
+
+A missing file or absent selection defaults to headless without a warning. Invalid values, a non-object JSON config, malformed JSON, or unreadable configuration warn and fall back to headless rather than blocking dispatch. Warnings appear as UI notifications when available, otherwise on stderr. Configuration is read once per dispatch (for the whole batch or chain), so edits apply to the next dispatch; management calls do not read it.
+
+The optional per-call `transport` overrides the file for every worker in that call, including `tasks`, `chain`, background jobs and workflow resumes:
+
+```ts
+{ task: "Review ...", cwd: "/path/to/repo", transport: "headless" }
+{ task: "Implement ...", cwd: "/path/to/repo", transport: "herdr" }
+```
+
+It accepts `headless`, `herdr`, `orca`, and deprecated `herdr-tab`. An explicit override ignores the config file, even if that file is invalid or unreadable. There is no per-task override within a batch.
+
+**Migration:** `defaultTransport: "headless"` remains supported but deprecated. `defaultTransport: "herdr-tab"` remains a deprecated **auto-detect alias**: use Herdr when its required context is present; otherwise warn and use headless. Per-call `transport: "herdr-tab"` has the same meaning and emits a deprecation warning. Replace these with explicit `executionModel` / `transport` values. Precedence is **per-call `transport` > `executionModel` > legacy `defaultTransport` > headless**. If `executionModel` is present but invalid, it warns and uses headless rather than consulting the legacy key. Unconfigured sessions no longer automatically open Herdr tabs; opt in with `executionModel: "herdr"`.
+
 ### Watching workers in Herdr
 
-In **Herdr TUI 0.9.5** (local Unix socket, protocol 22), Pi detects the inherited Herdr caller context automatically. Each worker gets a fresh tab in the caller's workspace, at the task's `cwd`, without stealing focus. This includes parallel workers, individual chain steps, background jobs, and resumed workflow roles. Outside Herdr, workers run headlessly as usual.
+With `herdr` selected, **Herdr TUI 0.9.5** (local Unix socket, protocol 22) gives each worker a fresh tab in the caller's workspace, at the task's `cwd`, without stealing focus. This includes parallel workers, individual chain steps, background jobs, and resumed workflow roles.
 
-The tab streams assistant text as it is generated, even when the worker does not use tools. It also shows tool names and diagnostics. It is for observation only: steer or cancel work from the parent Pi session, not from the worker tab. Pi closes only the tab it created and reports the result in the parent. Closing a worker tab yourself interrupts the worker. After an ambiguous launch, Pi checks for the exact owned tab for up to four seconds and never starts a second copy headlessly. A tab created after that window may need manual cleanup; cleanup warnings are separate from the worker outcome. Herdr Desktop/Core is not supported.
+The tab streams assistant text as it is generated, even when the worker does not use tools. It also shows tool names and diagnostics. It is for observation only: steer or cancel work from the parent Pi session, not from the worker tab. Pi closes only the tab it created and reports the result in the parent. Closing a worker tab yourself interrupts the worker. After an ambiguous launch, Pi checks for the exact owned tab for up to four seconds and never starts a second copy headlessly. A tab created after that window may need manual cleanup; cleanup warnings are separate from the worker outcome. Herdr Desktop/Core is not supported. Fallback happens only when the required context is absent, before launch. Once Herdr is selected, socket, allocation or worker errors fail the dispatch rather than retrying headlessly, preventing duplicate execution.
 
 If the result channel drops after launch, Pi waits up to seven seconds for evidence that the worker exited. A closed tab is not proof of exit. If Pi cannot confirm termination, the workflow role remains unavailable and its saved session is left intact: neither redispatch (including `freshSession`) nor workflow cleanup can clear that guard. Verify the worker is stopped before recovering the role manually.
 
@@ -128,6 +157,22 @@ Read-only reviewers never commit. Repairs commit their fixes and report the new 
 Keep intermediate commits through review. Compare the original test baseline, the test-stage changes and each implementation/repair stage diff so acceptance tests cannot be quietly weakened. After repairs or rebases, rerun the tests and bind review to the actual resulting SHA, not a superseded revision. Squash only the final PR after review, preserving intended changes and the recorded stage handoffs.
 
 Workflow `list` details report cumulative active run time separately from persistent idle/waiting time, so between-dispatch waiting is never charged as active execution.
+
+## Tests
+
+Use Node.js 22.18+ (native TypeScript type stripping) and an installed Pi runtime:
+
+```sh
+node --test tests/*.test.mjs
+```
+
+The lifecycle suite discovers Pi in `~/.local/lib/node_modules` or the global npm prefix. For another installation layout, set `PI_TEST_AGENT_ROOT` to the `@earendil-works/pi-coding-agent` package directory:
+
+```sh
+PI_TEST_AGENT_ROOT=/path/to/node_modules/@earendil-works/pi-coding-agent node --test tests/*.test.mjs
+```
+
+Config resolution is unit-tested with injected file reads, plus a temporary-file loader check. Dispatch tests reuse the local socket/child fixtures; they do not contact a live terminal server or model provider.
 
 ## UI
 

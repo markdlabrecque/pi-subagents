@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync, realpathSync, readFileSync } from "node:fs";
+import { existsSync, realpathSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createConnection, createServer } from "node:net";
 import { EventEmitter, once } from "node:events";
@@ -18,10 +18,11 @@ const index = await readFile(path.join(root, "index.ts"), "utf8");
 const widgetLayout = await readFile(path.join(root, "widget-layout.ts"), "utf8");
 const globalNodeModules = spawnSync("npm", ["root", "-g"], { encoding: "utf8" }).stdout.trim();
 const localPiRoot = path.join(os.homedir(), ".local", "lib", "node_modules", "@earendil-works", "pi-coding-agent");
-const piRoot = await stat(path.join(localPiRoot, "package.json")).then(() => localPiRoot, () => path.join(globalNodeModules, "@earendil-works", "pi-coding-agent"));
+const piRoot = process.env.PI_TEST_AGENT_ROOT ?? await stat(path.join(localPiRoot, "package.json")).then(() => localPiRoot, () => path.join(globalNodeModules, "@earendil-works", "pi-coding-agent"));
 const piRequire = createRequire(path.join(piRoot, "package.json"));
 const createJiti = piRequire("jiti");
-const nodeModules = path.join(piRoot, "node_modules");
+// Support both nested npm dependencies and Pi's flattened release installation.
+const nodeModules = existsSync(path.join(piRoot, "node_modules", "@earendil-works", "pi-ai")) ? path.join(piRoot, "node_modules") : path.resolve(piRoot, "../..");
 const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
   "@earendil-works/pi-coding-agent": path.join(piRoot, "dist", "index.js"),
   "@earendil-works/pi-ai": path.join(nodeModules, "@earendil-works", "pi-ai", "dist", "compat.js"),
@@ -32,9 +33,12 @@ const testAgentDir = await mkdtemp(path.join(os.tmpdir(), "pi-test-agent-runtime
 const inheritedAgentDir = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = testAgentDir;
 const subagentModule = await jiti.import(path.join(root, "index.ts"));
-if (inheritedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-else process.env.PI_CODING_AGENT_DIR = inheritedAgentDir;
-test.after(() => rm(testAgentDir, { recursive: true, force: true }));
+// Keep dispatch-time config reads isolated from the user's real agent directory too.
+test.after(async () => {
+  if (inheritedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = inheritedAgentDir;
+  await rm(testAgentDir, { recursive: true, force: true });
+});
 
 async function hookFixture(t) {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-unguarded-child-"));
@@ -496,7 +500,7 @@ const param = key => args[args.indexOf(key) + 1];
 const prompt = fs.readFileSync(param('--append-system-prompt'), 'utf8');
 fs.writeFileSync(path.join(param('--session-dir'), 'session.jsonl'), 'stub session');
 ${body}`);
-  const overrides = { PI_SUBAGENT_PROFILES: undefined, ...envOverrides };
+  const overrides = { PI_SUBAGENT_PROFILES: undefined, PI_CODING_AGENT_DIR: testAgentDir, ...envOverrides };
   const previous = Object.fromEntries(Object.keys(overrides).map(key => [key, process.env[key]]));
   const apply = values => {
     for (const [key, value] of Object.entries(values)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -852,7 +856,7 @@ async function herdrFixture(t, options = {}) {
   const cwd = path.join(dir, "worker ' cwd");
   await mkdir(cwd);
   const socket = path.join(dir, "herdr.sock");
-  const env = { HERDR_ENV: "1", HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "work", HERDR_PANE_ID: "parent-pane", HERDR_TAB_ID: "parent-tab" };
+  const env = { HERDR_ENV: "1", HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "work", HERDR_PANE_ID: "parent-pane", HERDR_TAB_ID: "parent-tab", ...options.context };
   const proxyPath = path.join(dir, "proxy.sock");
   let cutResultChannel, resultChannel;
   const proxy = options.proxyResultChannel && createServer(runner => {
@@ -885,7 +889,7 @@ if (task === 'stream text') {
   else if (task === 'lose runner') process.kill(process.ppid, 'SIGKILL');
   else if (task === 'hold' || task === 'delayed stop') setInterval(() => {}, 1000);
   else complete('stub result');
-}`, options.headless ? {} : env);
+}`, { ...(options.headless ? {} : env), PI_CODING_AGENT_DIR: dir });
   const parent = { workspace_id: "work", tab_id: "parent-tab", pane_id: "parent-pane" };
   const requests = [], owned = [], closed = [], tabs = new Map(), results = [], events = [];
   const live = new Set(), children = new Set();
@@ -898,7 +902,9 @@ if (task === 'stream text') {
       const { id, method, params } = request;
       const send = body => peer.write(JSON.stringify({ id, ...body }) + "\n");
       const missing = () => send({ error: { code: "tab_not_found", message: "No such tab" } });
-      if (method === "pane.get") return send({ result: { type: "pane_info", pane: parent } });
+      if (method === "pane.get") return params.pane_id === parent.pane_id
+        ? send({ result: { type: "pane_info", pane: parent } })
+        : send({ error: { code: "pane_not_found", message: "Unknown caller pane" } });
       if (method === "tab.list") {
         send({ result: { type: "tab_list", tabs: [...tabs.values()].map(({ tab_id, workspace_id, label }) => ({ tab_id, workspace_id, label })) } });
         allocateAfterList?.(); allocateAfterList = undefined;
@@ -956,15 +962,130 @@ if (task === 'stream text') {
     events.push({ name, data });
     if (name === "pi:activity/v1" && data.progress?.label === "read") ready();
   } });
-  const ctx = { cwd: dir, hasUI: false, ui: {}, modelRegistry: { find() { return { maxTokens: 100 }; } }, sessionManager: { getSessionId() { return "herdr-test-parent"; } } };
+  const warnings = [];
+  const ctx = { cwd: dir, hasUI: options.withUI ?? false, ui: { setWidget() {}, notify(text, type) { warnings.push({ text, type }); } }, modelRegistry: { find() { return { maxTokens: 100 }; } }, sessionManager: { getSessionId() { return "herdr-test-parent"; } } };
   const execute = async (params, signal, update) => {
-    const result = await subagent.execute("herdr-test", { cwd, ...params }, signal, update, ctx);
+    const result = await subagent.execute("herdr-test", { cwd, transport: options.headless ? "headless" : "herdr", ...params }, signal, update, ctx);
     results.push(...result.details.results);
     return result;
   };
   const calls = async () => (await readFile(path.join(cwd, "calls"), "utf8").catch(error => { if (error.code !== "ENOENT") throw error; return ""; })).trim().split("\n").filter(Boolean).map(JSON.parse);
-  return { cwd, execute, calls, requests, tabs, owned, closed, close, messages, delivered, events, hooks, workerReady, workerTab, cutResultChannel: () => cutResultChannel() };
+  const configPath = path.join(dir, "subagents.json");
+  const configure = value => value === undefined
+    ? rm(configPath, { force: true })
+    : writeFile(configPath, value);
+  return { cwd, execute, calls, requests, tabs, owned, closed, close, messages, delivered, events, hooks, warnings, configure, configPath, workerReady, workerTab, cutResultChannel: () => cutResultChannel() };
 }
+
+test("transport schema accepts the execution models and legacy alias in both profile modes", async () => {
+  const { Check } = await import(piRequire.resolve("typebox/value"));
+  for (const profiles of [false, true]) {
+    const { subagent } = loadWithFakePi({ profiles });
+    for (const transport of ["headless", "herdr", "orca", "herdr-tab"]) assert.equal(Check(subagent.parameters, { transport }), true);
+    for (const transport of ["herdr-core", "invalid", null, 1]) assert.equal(Check(subagent.parameters, { transport }), false);
+    assert.equal(subagent.parameters.properties.transport.type, "string");
+    assert.match(subagent.parameters.properties.transport.description, /overrides subagents.json executionModel/);
+  }
+});
+
+test("dispatch uses the configured model, rereads config and honors overrides without duplicate launches", async t => {
+  const f = await herdrFixture(t, { withUI: true });
+  let calls = 0, tabs = 0;
+  const run = async (params, expected) => {
+    const result = await f.execute({ task: "configured worker", transport: undefined, ...params });
+    assert.equal(result.details.results[0].status, "done");
+    assert.equal((await f.calls()).length, ++calls, "dispatch starts exactly one child");
+    if (expected === "herdr") tabs++;
+    assert.equal(f.owned.length, tabs);
+    assert.equal(f.closed.length, tabs, "only owned Herdr tabs need cleanup");
+    return result;
+  };
+  await run({}, "headless"); // Missing config stays headless even in a Herdr terminal.
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  await run({}, "herdr");
+  await run({ transport: "headless" }, "headless");
+  await f.configure(JSON.stringify({ executionModel: "headless" }));
+  await run({}, "headless");
+  await run({ transport: "herdr" }, "herdr");
+  assert.deepEqual(f.warnings, []);
+  await f.configure("{malformed");
+  await run({}, "headless");
+  assert.equal(f.warnings.length, 1);
+  assert.equal(f.warnings[0].type, "warning");
+  assert.match(f.warnings[0].text, /malformed JSON.*using headless/);
+  await run({ transport: "herdr" }, "herdr");
+  assert.equal(f.warnings.length, 1, "explicit override ignores broken config");
+  await f.configure(JSON.stringify({ defaultTransport: "herdr-tab" }));
+  await run({}, "herdr");
+  assert.match(f.warnings.at(-1).text, /defaultTransport.*deprecated/);
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  await run({ transport: "herdr-tab" }, "herdr");
+  assert.match(f.warnings.at(-1).text, /transport herdr-tab.*deprecated/);
+  await run({ transport: "orca" }, "headless");
+  assert.match(f.warnings.at(-1).text, /orca.*not implemented.*using headless/);
+  await f.configure(JSON.stringify({ executionModel: "invalid" }));
+  const before = f.warnings.length;
+  const parallel = await f.execute({ transport: undefined, tasks: [{ task: "one", cwd: f.cwd }, { task: "two", cwd: f.cwd }] });
+  assert.ok(parallel.details.results.every(child => child.status === "done"));
+  assert.equal(f.warnings.length, before + 1, "warn once per batch, not once per worker");
+  assert.equal((await f.calls()).length, calls + 2);
+  assert.equal(f.owned.length, tabs);
+  const background = await f.execute({ transport: undefined, task: "background fallback", background: true });
+  assert.ok(background.details.jobId);
+  await f.delivered;
+  assert.match(f.messages[0].message.content, /1\/1 subagents completed/);
+  assert.equal((await f.calls()).length, calls + 3);
+  assert.equal(f.owned.length, tabs);
+});
+
+test("a blank caller pane does not hide usable Herdr workspace context", async t => {
+  const f = await herdrFixture(t, { context: { HERDR_PANE_ID: " " } });
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  const result = await f.execute({ task: "workspace context", transport: undefined });
+  assert.equal(result.details.results[0].status, "done");
+  assert.equal(f.owned.length, 1);
+  assert.ok(!f.requests.some(request => request.method === "pane.get"));
+  assert.equal(f.requests.find(request => request.method === "layout.apply").params.workspace_id, "work");
+});
+
+test("chains snapshot config while subsequent dispatches and workflow resumes reread it", async t => {
+  const f = await herdrFixture(t);
+  await f.configure(JSON.stringify({ executionModel: "headless" }));
+  let changed = false;
+  const chain = await f.execute({ transport: undefined, chain: [{ task: "first", cwd: f.cwd }, { task: "second", cwd: f.cwd }] }, undefined, () => {
+    if (changed) return;
+    changed = true;
+    writeFileSync(f.configPath, JSON.stringify({ executionModel: "herdr" }));
+  });
+  assert.ok(changed);
+  assert.ok(chain.details.results.every(child => child.status === "done"));
+  assert.equal(f.owned.length, 0, "both steps use the initial headless selection");
+  const role = { transport: undefined, lifecycle: "workflow", workflowId: `config-resume-${process.pid}`, agentId: "role", task: "work" };
+  const first = await f.execute(role);
+  assert.equal(first.details.results[0].status, "done");
+  assert.equal(f.owned.length, 1, "the next dispatch observes the config edit");
+  await f.configure(JSON.stringify({ executionModel: "headless" }));
+  const resumed = await f.execute(role);
+  assert.equal(resumed.details.results[0].status, "done");
+  assert.equal(f.owned.length, 1, "resume observes the new headless selection");
+  const calls = await f.calls();
+  assert.equal(calls.length, 4);
+  assert.ok(calls.at(-1).args.includes("--session"), "changing transport preserves the workflow session");
+  await f.execute({ action: "closeWorkflow", workflowId: role.workflowId });
+});
+
+test("missing Herdr context warns to stderr and still executes headlessly", async t => {
+  const f = await herdrFixture(t, { headless: true });
+  const warnings = [];
+  t.mock.method(console, "error", text => warnings.push(text));
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  const result = await f.execute({ task: "outside Herdr", transport: undefined });
+  assert.equal(result.details.results[0].status, "done");
+  assert.equal((await f.calls()).length, 1);
+  assert.equal(f.requests.length, 0);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /HERDR_SOCKET_PATH.*using headless/);
+});
 
 test("Herdr runs each parallel worker in its own unfocused tab and returns results after cleanup", { timeout: 10000 }, async t => {
   const f = await herdrFixture(t);

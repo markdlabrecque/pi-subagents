@@ -84,7 +84,9 @@ export class HerdrDispatch {
   constructor(private readonly env: NodeJS.ProcessEnv) {}
 
   async run(invocation: WorkerInvocation, signal: AbortSignal, output: WorkerOutput): Promise<number> {
-    const { HERDR_SOCKET_PATH: socketPath, HERDR_PANE_ID: callerPane, HERDR_WORKSPACE_ID: callerWorkspace } = this.env;
+    const socketPath = this.env.HERDR_SOCKET_PATH;
+    const callerPane = this.env.HERDR_PANE_ID?.trim() || undefined;
+    const callerWorkspace = this.env.HERDR_WORKSPACE_ID?.trim() || undefined;
     if (signal.aborted) return 1;
     if (!socketPath?.startsWith("/") || (!callerPane && !callerWorkspace)) throw new Error("Missing local Herdr socket or caller workspace");
     // A pane may have moved since its environment was injected. Never use focused UI state.
@@ -247,6 +249,5 @@ export class HerdrDispatch {
   }
 }
 
-export function inHerdr(env: NodeJS.ProcessEnv): boolean {
-  return process.platform !== "win32" && (env.HERDR_ENV === "1" || Boolean(env.HERDR_SOCKET_PATH && (env.HERDR_PANE_ID || env.HERDR_WORKSPACE_ID)));
-}
+// Retain the helper export for consumers; dispatch selection lives in execution-model.ts.
+export { hasHerdrContext as inHerdr } from "./execution-model.ts";
