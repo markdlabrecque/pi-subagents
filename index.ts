@@ -12,8 +12,10 @@ import { renderAgentGrid, type AgentCard } from "./widget-layout.ts";
 import { createAgentActivity } from "./activity.ts";
 import { HerdrDispatch, type WorkerInvocation, type WorkerOutput } from "./herdr-transport.ts";
 import { loadExecutionModel, TRANSPORTS } from "./execution-model.ts";
+import { OrcaDispatch, orcaCLI, orcaWorkerStopped, type OrcaRecovery } from "./orca-transport.ts";
 import { workerStop } from "./worker-stop.mjs";
 import { READ_ONLY_TOOLS } from "./child-guard.ts";
+import { recoverWorkflowSession } from "./workflow-session.ts";
 
 const MAX_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -86,15 +88,21 @@ interface WorkflowAgentRecord {
   ownerId: string; lastTask?: string; lastResult?: string; reason?: string; terminationUnconfirmed?: true;
   /** Compatibility with interactive workers launched before the execution-model migration. */
   herdrRecovery?: { dir: string; name: string; localBoot?: { machine: string; boot: string } };
+  orcaRecovery?: OrcaRecovery;
   /** Cumulative child execution only; idle time between workflow dispatches is separate. */
   activeRunMs?: number; idleWaitingMs?: number; lastEndedAt?: string;
 }
 interface WorkflowRecord { workflowId: string; runDir: string; agents: Record<string, WorkflowAgentRecord>; createdAt: string; updatedAt: string; }
 const safeId = (value: string) => value.replace(/[^a-zA-Z0-9._-]/g, "_");
 const unconfirmedStop = (ownerId: string, record?: WorkflowAgentRecord) => unpersistedStops.has(ownerId) || record?.terminationUnconfirmed;
-const STOP_UNCONFIRMED = "Previous Herdr worker termination could not be confirmed";
+const STOP_UNCONFIRMED = "Previous worker termination could not be confirmed";
 async function requireStopped(ownerId: string, record?: WorkflowAgentRecord) {
-  if (unconfirmedStop(ownerId, record)) throw new Error(`${STOP_UNCONFIRMED}; workflow role is unavailable (${ownerId})`);
+  if (record?.orcaRecovery) {
+    // Only the lease runner's observed-exit marker authorizes reuse. Never close saved IDs.
+    const stopped = await orcaWorkerStopped(record.orcaRecovery);
+    if (!stopped) throw new Error(`Orca stop unconfirmed for ${ownerId}: ${record.orcaRecovery.name}. No stale terminal ID will be closed automatically.`);
+    unpersistedStops.delete(ownerId);
+  } else if (unconfirmedStop(ownerId, record)) throw new Error(`${STOP_UNCONFIRMED}; workflow role is unavailable (${ownerId})`);
   const proof = record?.herdrRecovery;
   if (!proof) return;
   // Observe old bridge proofs only; never operate on persisted terminal IDs.
@@ -149,7 +157,7 @@ const paramsSchema = (profiles: boolean) => Type.Object({
   model: Type.Optional(Type.String({ description: "Optional model override for single mode" })),
   thinking: Type.Optional(Type.Enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, { type: "string", description: "Optional thinking-level override for single mode" })),
   maxTokens: Type.Optional(Type.Integer({ minimum: 1, description: "Optional maximum output tokens override" })),
-  transport: Type.Optional(Type.Enum(TRANSPORTS, { type: "string", description: "Execution model for all workers in this call; overrides subagents.json executionModel. headless (default), herdr, or reserved orca (warns and uses headless). herdr-tab is a deprecated auto-detect alias. Missing Herdr context warns and uses headless." })),
+  transport: Type.Optional(Type.Enum(TRANSPORTS, { type: "string", description: "Execution model for all workers in this call; overrides subagents.json executionModel. headless (default), herdr, or orca. herdr-tab is a deprecated auto-detect alias. Missing caller context or unavailable Orca CLI before launch warns and uses headless." })),
   readOnly: Type.Optional(Type.Boolean({ description: "Allow only read, grep, find, and ls (or a narrower profile list); disable extension, skill, prompt template, and MCP discovery" })),
   background: Type.Optional(Type.Boolean({ description: "Return immediately and deliver the result later as one follow-up message; works for single, tasks, and chain" })),
   jobId: Type.Optional(Type.String({ description: "Background job id for action cancel" })),
@@ -352,8 +360,11 @@ export default function (pi: ExtensionAPI) {
         for (const ownerId of workerStops.keys()) if (ownerId.startsWith(`${safeId(workflowId)}:`)) stop(ownerId);
         const runs = [...workflowRuns.entries()].filter(([id]) => id.startsWith(`${safeId(workflowId)}:`)).map(([, run]) => run);
         await Promise.all(runs);
-        for (const ownerId of unpersistedStops) if (ownerId.startsWith(`${safeId(workflowId)}:`)) await requireStopped(ownerId);
         workflow = await readWorkflow(workflowId);
+        for (const ownerId of unpersistedStops) if (ownerId.startsWith(`${safeId(workflowId)}:`)) {
+          const saved = Object.values(workflow?.agents ?? {}).find(agent => agent.ownerId === ownerId);
+          await requireStopped(ownerId, saved);
+        }
         if (!workflow) return `Workflow ${workflowId} is already closed`;
         return await mutateWorkflow(workflowId, async () => {
           const current = await readWorkflow(workflowId);
@@ -430,7 +441,7 @@ export default function (pi: ExtensionAPI) {
         const publishActivity = () => activity.update({ model: state.modelUsed, progress: { label: activityTool },
           stats: { turns: activityTurns, toolCalls: activityToolCalls, tokens: activityTokens } });
         let completedSuccessfully = false;
-        let herdr: HerdrDispatch | undefined;
+        let herdr: HerdrDispatch | OrcaDispatch | undefined;
         let cleanupWarning: string | undefined;
         let exitCode: number;
         let diagnostics: string | undefined;
@@ -446,7 +457,7 @@ export default function (pi: ExtensionAPI) {
           if ((profiles && prior.builtin === true) || prior.profile !== agent.name || prior.cwd !== path.resolve(spec.cwd)) throw new Error("A workflow agent cannot change profile or working directory when resumed");
         };
         if (workflowLifecycle) await validateIdentity((await readWorkflow(params.workflowId!))?.agents[params.agentId!]);
-        const sessionDir = workflowLifecycle ? path.join(runDir, `session-${safeId(params.agentId!)}${params.freshSession ? `-${crypto.randomUUID()}` : ""}`) : path.join(runDir, `session-${index + 1}`);
+        let sessionDir = workflowLifecycle ? path.join(runDir, `session-${safeId(params.agentId!)}${params.freshSession ? `-${crypto.randomUUID()}` : ""}`) : path.join(runDir, `session-${index + 1}`);
         await fs.promises.mkdir(sessionDir, { recursive: true });
         let workflow: WorkflowRecord | undefined;
         let existing: WorkflowAgentRecord | undefined;
@@ -456,6 +467,14 @@ export default function (pi: ExtensionAPI) {
             workflow = await readWorkflow(params.workflowId!);
             existing = workflow?.agents[params.agentId!];
             await validateIdentity(existing);
+            if (existing && !params.freshSession) {
+              // Stop proof must precede discovery: a first-run crash may have written
+              // the real transcript but never reached final sessionFile persistence.
+              sessionDir = existing.sessionDir;
+              await fs.promises.mkdir(sessionDir, { recursive: true });
+              state.sessionDir = sessionDir;
+              existing.sessionFile ??= await recoverWorkflowSession(sessionDir, existing.cwd);
+            }
             workflowStartedAt = state.startedAt;
             const now = new Date().toISOString();
             workflow ??= { workflowId: params.workflowId!, runDir, agents: {}, createdAt: now, updatedAt: now };
@@ -527,12 +546,33 @@ export default function (pi: ExtensionAPI) {
         else if (workflowLifecycle && closingAgents.has(id)) stop("Agent closed");
         if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
         try {
-          if (execution.executionModel === "herdr") {
+          if (execution.executionModel === "orca") {
+            const orca = new OrcaDispatch(orcaCLI(env, ctx.cwd));
+            let available = false;
+            try { await orca.prepare(); available = true; }
+            catch (error) { warn(ctx, `Subagents: Orca unavailable before launch (${String(error)}); using headless.`); }
+            if (available) {
+              herdr = orca;
+              // Preserve all child flags, but attach the interactive TUI to Orca's PTY.
+              const interactiveArgs = args.slice(3);
+              interactiveArgs[interactiveArgs.indexOf("--exclude-tools") + 1] = "subagent,herdr_layout,herdr_agent,herdr_pane";
+              interactiveArgs.splice(interactiveArgs.length - 1, 0, "--extension", path.join(import.meta.dirname, "herdr-bridge.ts"));
+              exitCode = await orca.run({ ...piInvocation(interactiveArgs), cwd: invocation.cwd, env }, controller.signal, outputStream, async proof => {
+                env.PI_SUBAGENT_BRIDGE_DIR = proof.dir;
+                if (workflowLifecycle) await mutateWorkflow(params.workflowId!, async () => {
+                  const current = await readWorkflow(params.workflowId!);
+                  if (!current?.agents[params.agentId!]) throw new Error("Workflow disappeared before Orca launch");
+                  current.agents[params.agentId!].orcaRecovery = proof;
+                  await writeWorkflow(current);
+                });
+              });
+            } else exitCode = await runHeadless(invocation, controller.signal, outputStream);
+          } else if (execution.executionModel === "herdr") {
             herdr = new HerdrDispatch(env);
             exitCode = await herdr.run(invocation, controller.signal, outputStream);
           } else exitCode = await runHeadless(invocation, controller.signal, outputStream);
         } catch (error) {
-          stderr += `${herdr ? "Herdr launch/transport failed: " : "Child launch failed: "}${error instanceof Error ? error.message : String(error)}\n`;
+          stderr += `${herdr instanceof OrcaDispatch ? "Orca launch/transport failed: " : herdr ? "Herdr launch/transport failed: " : "Child launch failed: "}${error instanceof Error ? error.message : String(error)}\n`;
           exitCode = 1;
         } finally {
           workerStops.delete(id);
@@ -550,12 +590,13 @@ export default function (pi: ExtensionAPI) {
         if (workflowLifecycle) await mutateWorkflow(params.workflowId!, async () => {
           workflow = await readWorkflow(params.workflowId!);
           if (workflow?.agents[params.agentId!]) {
-            const files = (await fs.promises.readdir(sessionDir).catch(() => [] as string[])).filter(f => f.endsWith(".jsonl")).sort();
-            const record = workflow.agents[params.agentId!]; record.sessionFile = files.length ? path.join(sessionDir, files[files.length - 1]) : record.sessionFile;
+            const record = workflow.agents[params.agentId!];
+            record.sessionFile = await recoverWorkflowSession(sessionDir, record.cwd) ?? record.sessionFile;
             record.status = state.status; record.updatedAt = new Date().toISOString(); record.lastEndedAt = record.updatedAt;
             record.activeRunMs = (record.activeRunMs ?? 0) + Math.max(0, Date.now() - (state.startedAt ?? Date.now()));
             record.lastResult = state.output?.slice(0, 2000); record.reason = state.reason;
             if (herdr?.terminationUnconfirmed) record.terminationUnconfirmed = true;
+            else { delete record.terminationUnconfirmed; delete record.orcaRecovery; }
             await writeWorkflow(workflow);
             unpersistedStops.delete(id);
           }
@@ -571,6 +612,7 @@ export default function (pi: ExtensionAPI) {
               record.status = state.status === "aborted" || closingWorkflows.has(params.workflowId!) || closingAgents.has(id) ? "aborted" : "failed";
               record.reason = activityError; record.updatedAt = new Date(endedAt).toISOString(); record.lastEndedAt = record.updatedAt;
               if (herdr?.terminationUnconfirmed) record.terminationUnconfirmed = true;
+              else { delete record.terminationUnconfirmed; delete record.orcaRecovery; }
               await writeWorkflow(workflow);
               unpersistedStops.delete(id);
             });
@@ -579,7 +621,9 @@ export default function (pi: ExtensionAPI) {
           }
           throw error;
         } finally {
-          cleanupWarning = await herdr?.cleanup();
+          cleanupWarning = herdr instanceof OrcaDispatch
+            ? await herdr.cleanup(workflowLifecycle && !completedSuccessfully)
+            : await herdr?.cleanup();
           if (cleanupWarning && (!completedSuccessfully || shuttingDown)) warn(ctx, cleanupWarning);
           // Final persistence can throw after the subprocess already set status=done.
           metrics.finish(state, !completedSuccessfully);
@@ -700,7 +744,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "subagent", label: "Subagent",
-    description: `${profiles ? "Delegate to an exact named profile; use list_agent_profiles for discovery." : "Delegate a task to the built-in general-purpose agent; no profile is needed."} Default to single mode. Use tasks only when parallel execution is explicitly requested. Child sessions use normal Pi context and compaction rules, are removed on success, and retained for 24 hours on failure. Maximum ${MAX_TASKS} tasks, ${MAX_CONCURRENCY} concurrent, 30 minute default timeout. Execution defaults to headless; subagents.json executionModel or per-call transport selects headless, herdr, or reserved orca (headless fallback).`,
+    description: `${profiles ? "Delegate to an exact named profile; use list_agent_profiles for discovery." : "Delegate a task to the built-in general-purpose agent; no profile is needed."} Default to single mode. Use tasks only when parallel execution is explicitly requested. Child sessions use normal Pi context and compaction rules, are removed on success, and retained for 24 hours on failure. Maximum ${MAX_TASKS} tasks, ${MAX_CONCURRENCY} concurrent, 30 minute default timeout. Execution defaults to headless; subagents.json executionModel or per-call transport selects headless, herdr, or orca.`,
     promptSnippet: "Delegate isolated tasks to one or more subagents",
     promptGuidelines: [
       profiles ? "Use list_agent_profiles to discover exact profile names for subagent." : "Use subagent with a task alone; it runs the built-in general-purpose agent.",
@@ -720,7 +764,7 @@ export default function (pi: ExtensionAPI) {
         const workflowText = workflows.length ? workflows.map(w => `${w.workflowId}: ${Object.values(w.agents).map(a => {
           const active = a.activeRunMs ?? 0;
           const idle = (a.idleWaitingMs ?? 0) + (a.status !== "running" && a.lastEndedAt ? Math.max(0, Date.now() - Date.parse(a.lastEndedAt)) : 0);
-          return `${a.agentId}=${a.status}${unconfirmedStop(a.ownerId, a) || a.herdrRecovery ? " (unavailable: worker termination unconfirmed)" : ""} (cumulative active run time ${active}ms; persistent idle/waiting time ${idle}ms)`;
+          return `${a.agentId}=${a.status}${unconfirmedStop(a.ownerId, a) || a.herdrRecovery || a.orcaRecovery ? " (unavailable: worker termination unconfirmed)" : ""} (cumulative active run time ${active}ms; persistent idle/waiting time ${idle}ms)`;
         }).join(", ") || "no agents"}`).join("\n") : "No workflow agents.";
         const jobs = describeJobs();
         const text = `${workflowText}\n\n${jobs.length ? `Background jobs:\n${jobs.join("\n")}` : "No background jobs."}`;

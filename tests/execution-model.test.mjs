@@ -18,13 +18,18 @@ test("missing configuration defaults to headless, even inside Herdr", () => {
   }
 });
 
-test("executionModel accepts headless, herdr and reserved orca", () => {
+test("executionModel accepts headless, herdr and context-bound orca", () => {
   for (const executionModel of ["headless", "herdr"]) {
     assert.deepEqual(resolve({ executionModel }), { executionModel, warnings: [] });
   }
-  const reserved = resolve({ executionModel: "orca" });
-  fallback(reserved);
-  assert.match(reserved.warnings[0], /orca.*not implemented/i);
+  fallback(resolve({ executionModel: "orca" }));
+  for (const env of [{ ORCA_TERMINAL_HANDLE: "term_caller" }, { ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "chat" }]) {
+    assert.deepEqual(resolve({ executionModel: "orca" }, { env }), { executionModel: "orca", warnings: [] });
+    assert.equal(resolve(null, { transport: "orca", env }).executionModel, "orca");
+    fallback(resolve({ executionModel: "orca" }, { env, platform: "win32" }));
+  }
+  for (const env of [{}, { ORCA_ENVIRONMENT: "local" }, { ORCA_STRUCTURED_SESSION: "1" }, { ORCA_AGENT_SESSION_ID: "chat" }, { ORCA_TERMINAL_HANDLE: " " }])
+    fallback(resolve({ executionModel: "orca" }, { env }));
 });
 
 test("invalid config shapes and executionModel values warn and fall back", () => {
