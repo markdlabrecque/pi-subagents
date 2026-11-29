@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync, realpathSync, readFileSync } from "node:fs";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createConnection, createServer } from "node:net";
 import { EventEmitter, once } from "node:events";
@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-const inheritedChildEnv = Object.fromEntries(["PI_SUBAGENT_CHILD", "PI_WORKFLOW_ID", "PI_WORKFLOW_ROLE", ...Object.keys(process.env).filter(key => key.startsWith("HERDR_"))].map(key => [key, process.env[key]]));
+const inheritedChildEnv = Object.fromEntries(["PI_SUBAGENT_CHILD", "PI_WORKFLOW_ID", "PI_WORKFLOW_ROLE", ...Object.keys(process.env).filter(key => key.startsWith("HERDR_") || key.startsWith("HC_") || key.startsWith("ORCA_") || key === "PI_SUBAGENT_READ_ONLY_TOOLS")].map(key => [key, process.env[key]]));
 for (const key of Object.keys(inheritedChildEnv)) delete process.env[key];
 test.after(() => { for (const [key, value] of Object.entries(inheritedChildEnv)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
 const root = path.resolve(import.meta.dirname, "..");
@@ -18,10 +18,11 @@ const index = await readFile(path.join(root, "index.ts"), "utf8");
 const widgetLayout = await readFile(path.join(root, "widget-layout.ts"), "utf8");
 const globalNodeModules = spawnSync("npm", ["root", "-g"], { encoding: "utf8" }).stdout.trim();
 const localPiRoot = path.join(os.homedir(), ".local", "lib", "node_modules", "@earendil-works", "pi-coding-agent");
-const piRoot = await stat(path.join(localPiRoot, "package.json")).then(() => localPiRoot, () => path.join(globalNodeModules, "@earendil-works", "pi-coding-agent"));
+const piRoot = process.env.PI_TEST_AGENT_ROOT ?? await stat(path.join(localPiRoot, "package.json")).then(() => localPiRoot, () => path.join(globalNodeModules, "@earendil-works", "pi-coding-agent"));
 const piRequire = createRequire(path.join(piRoot, "package.json"));
 const createJiti = piRequire("jiti");
-const nodeModules = path.join(piRoot, "node_modules");
+// Support both nested npm dependencies and Pi's flattened release installation.
+const nodeModules = existsSync(path.join(piRoot, "node_modules", "@earendil-works", "pi-ai")) ? path.join(piRoot, "node_modules") : path.resolve(piRoot, "../..");
 const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
   "@earendil-works/pi-coding-agent": path.join(piRoot, "dist", "index.js"),
   "@earendil-works/pi-ai": path.join(nodeModules, "@earendil-works", "pi-ai", "dist", "compat.js"),
@@ -32,16 +33,23 @@ const testAgentDir = await mkdtemp(path.join(os.tmpdir(), "pi-test-agent-runtime
 const inheritedAgentDir = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = testAgentDir;
 const subagentModule = await jiti.import(path.join(root, "index.ts"));
-if (inheritedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-else process.env.PI_CODING_AGENT_DIR = inheritedAgentDir;
-test.after(() => rm(testAgentDir, { recursive: true, force: true }));
+// Keep dispatch-time config reads isolated from the user's real agent directory too.
+test.after(async () => {
+  if (inheritedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = inheritedAgentDir;
+  await rm(testAgentDir, { recursive: true, force: true });
+});
 
-async function hookFixture(t) {
+async function hookFixture(t, readOnly, bridge = false) {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-unguarded-child-"));
   const coord = path.join(cwd, "coord");
   await mkdir(coord);
-  const saved = { PI_SUBAGENT_ID: process.env.PI_SUBAGENT_ID, PI_SUBAGENT_COORD_DIR: process.env.PI_SUBAGENT_COORD_DIR, PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD };
+  const saved = { PI_SUBAGENT_ID: process.env.PI_SUBAGENT_ID, PI_SUBAGENT_COORD_DIR: process.env.PI_SUBAGENT_COORD_DIR, PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD, PI_SUBAGENT_READ_ONLY_TOOLS: process.env.PI_SUBAGENT_READ_ONLY_TOOLS, PI_SUBAGENT_BRIDGE_DIR: process.env.PI_SUBAGENT_BRIDGE_DIR };
   Object.assign(process.env, { PI_SUBAGENT_ID: "stage-two", PI_SUBAGENT_COORD_DIR: coord, PI_SUBAGENT_CHILD: "1" });
+  if (bridge) process.env.PI_SUBAGENT_BRIDGE_DIR = cwd;
+  else delete process.env.PI_SUBAGENT_BRIDGE_DIR;
+  if (readOnly === undefined) delete process.env.PI_SUBAGENT_READ_ONLY_TOOLS;
+  else process.env.PI_SUBAGENT_READ_ONLY_TOOLS = readOnly;
   t.after(async () => {
     for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     await rm(cwd, { recursive: true, force: true });
@@ -104,6 +112,19 @@ test("nested delegation remains blocked without ownership coordination", async t
   const decision = await f.call("subagent", { agent: "worker", task: "nested" }, "nested");
   assert.equal(decision?.block, true);
   assert.match(decision.reason, /sub.?subagents|nested|cannot delegate/i);
+});
+for (const allowed of ["read,grep,find,ls", "read", "none"]) {
+  test(`read-only child enforces its allowlist (${allowed}) even for resumed tools`, async t => {
+    const f = await hookFixture(t, allowed);
+    for (const tool of ["read", "grep", "find", "ls", "bash", "edit", "write", "subagent", "herdr_pane", "custom_tool"]) {
+      assert.equal((await f.call(tool, {}, "resumed"))?.block === true, !allowed.split(",").includes(tool), tool);
+    }
+  });
+}
+test("interactive Orca children exclude delegation tools even on resumed sessions", async t => {
+  const f = await hookFixture(t, undefined, true);
+  for (const tool of ["subagent", "herdr_layout", "herdr_agent", "herdr_pane"]) assert.equal((await f.call(tool, {}, tool))?.block, true);
+  assert.notEqual((await f.call("read", {}, "read"))?.block, true);
 });
 const maxTokensOverride = await jiti.import(path.join(root, "max-tokens-override.ts"));
 
@@ -494,9 +515,13 @@ async function usePiStub(t, dir, body, envOverrides = {}) {
 const args = process.argv.slice(2), env = process.env;
 const param = key => args[args.indexOf(key) + 1];
 const prompt = fs.readFileSync(param('--append-system-prompt'), 'utf8');
-fs.writeFileSync(path.join(param('--session-dir'), 'session.jsonl'), 'stub session');
+const session = path.join(param('--session-dir'), 'session.jsonl');
+if (!fs.existsSync(session)) fs.writeFileSync(session, [
+  { type: 'session', version: 3, id: 'fixture', timestamp: new Date().toISOString(), cwd: process.cwd() },
+  { type: 'message', id: 'first', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: args.at(-1) } }
+].map(entry => JSON.stringify(entry)).join('\\n') + '\\n');
 ${body}`);
-  const overrides = { PI_SUBAGENT_PROFILES: undefined, ...envOverrides };
+  const overrides = { PI_SUBAGENT_PROFILES: undefined, PI_CODING_AGENT_DIR: testAgentDir, ...envOverrides };
   const previous = Object.fromEntries(Object.keys(overrides).map(key => [key, process.env[key]]));
   const apply = values => {
     for (const [key, value] of Object.entries(values)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -852,7 +877,7 @@ async function herdrFixture(t, options = {}) {
   const cwd = path.join(dir, "worker ' cwd");
   await mkdir(cwd);
   const socket = path.join(dir, "herdr.sock");
-  const env = { HERDR_ENV: "1", HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "work", HERDR_PANE_ID: "parent-pane", HERDR_TAB_ID: "parent-tab" };
+  const env = { HERDR_ENV: "1", HERDR_SOCKET_PATH: socket, HERDR_WORKSPACE_ID: "work", HERDR_PANE_ID: "parent-pane", HERDR_TAB_ID: "parent-tab", ...options.context };
   const proxyPath = path.join(dir, "proxy.sock");
   let cutResultChannel, resultChannel;
   const proxy = options.proxyResultChannel && createServer(runner => {
@@ -863,8 +888,14 @@ async function herdrFixture(t, options = {}) {
   });
   if (proxy) { proxy.listen(proxyPath); await once(proxy, "listening"); }
   await usePiStub(t, dir, `const task = args.at(-1).slice(6);
+if (env.PI_SUBAGENT_BRIDGE_DIR) {
+  console.log = line => fs.appendFileSync(path.join(env.PI_SUBAGENT_BRIDGE_DIR, 'events.jsonl'), line + '\\n');
+  if (task !== 'no settlement') process.once('exit', code => fs.writeFileSync(path.join(env.PI_SUBAGENT_BRIDGE_DIR, 'exit.json'), JSON.stringify({ code, settled: true, aborted: false })));
+}
 fs.appendFileSync(path.join(process.cwd(), 'calls'), JSON.stringify({ args, cwd: process.cwd(), pane: env.HERDR_PANE_ID, tab: env.HERDR_TAB_ID,
   child: env.PI_SUBAGENT_CHILD, maxTokens: env.PI_SUBAGENT_MAX_TOKENS, workflow: env.PI_WORKFLOW_ID, role: env.PI_WORKFLOW_ROLE, pid: process.pid,
+  readOnly: env.PI_SUBAGENT_READ_ONLY_TOOLS,
+  resumedSession: args.includes('--session') ? fs.readFileSync(param('--session'), 'utf8') : null,
   prompt }) + '\\n');
 if (task === 'delayed stop') process.on('SIGTERM', () => setTimeout(() => {
   fs.writeFileSync(path.join(process.cwd(), 'stopped'), 'clean exit');
@@ -883,9 +914,13 @@ if (task === 'stream text') {
     complete('Partial answer: ' + '😀'.repeat(20_000), 'Model error: ' + '界'.repeat(20_000));
   }
   else if (task === 'lose runner') process.kill(process.ppid, 'SIGKILL');
+  else if (task === 'lose runner on signal') {
+    setInterval(() => {}, 1000);
+    process.on('SIGUSR1', () => { process.kill(process.ppid, 'SIGKILL'); process.exit(0); });
+  }
   else if (task === 'hold' || task === 'delayed stop') setInterval(() => {}, 1000);
   else complete('stub result');
-}`, options.headless ? {} : env);
+}`, { ...(options.headless ? {} : env), PI_CODING_AGENT_DIR: dir });
   const parent = { workspace_id: "work", tab_id: "parent-tab", pane_id: "parent-pane" };
   const requests = [], owned = [], closed = [], tabs = new Map(), results = [], events = [];
   const live = new Set(), children = new Set();
@@ -898,7 +933,9 @@ if (task === 'stream text') {
       const { id, method, params } = request;
       const send = body => peer.write(JSON.stringify({ id, ...body }) + "\n");
       const missing = () => send({ error: { code: "tab_not_found", message: "No such tab" } });
-      if (method === "pane.get") return send({ result: { type: "pane_info", pane: parent } });
+      if (method === "pane.get") return params.pane_id === parent.pane_id
+        ? send({ result: { type: "pane_info", pane: parent } })
+        : send({ error: { code: "pane_not_found", message: "Unknown caller pane" } });
       if (method === "tab.list") {
         send({ result: { type: "tab_list", tabs: [...tabs.values()].map(({ tab_id, workspace_id, label }) => ({ tab_id, workspace_id, label })) } });
         allocateAfterList?.(); allocateAfterList = undefined;
@@ -952,19 +989,198 @@ if (task === 'stream text') {
   });
   let ready;
   const workerReady = new Promise(resolve => { ready = resolve; });
-  const { subagent, handlers: hooks, messages, delivered } = loadWithFakePi({ profiles: false, onEvent(name, data) {
+  const { subagent, handlers: hooks, messages, delivered } = loadWithFakePi({ profiles: options.profiles ?? false, onEvent(name, data) {
     events.push({ name, data });
     if (name === "pi:activity/v1" && data.progress?.label === "read") ready();
   } });
-  const ctx = { cwd: dir, hasUI: false, ui: {}, modelRegistry: { find() { return { maxTokens: 100 }; } }, sessionManager: { getSessionId() { return "herdr-test-parent"; } } };
+  const warnings = [];
+  const ctx = { cwd: dir, hasUI: options.withUI ?? false, ui: { setWidget() {}, notify(text, type) { warnings.push({ text, type }); } }, modelRegistry: { find() { return { maxTokens: 100 }; } }, sessionManager: { getSessionId() { return "herdr-test-parent"; } } };
   const execute = async (params, signal, update) => {
-    const result = await subagent.execute("herdr-test", { cwd, ...params }, signal, update, ctx);
+    const result = await subagent.execute("herdr-test", { cwd, transport: options.headless ? "headless" : "herdr", ...params }, signal, update, ctx);
     results.push(...result.details.results);
     return result;
   };
   const calls = async () => (await readFile(path.join(cwd, "calls"), "utf8").catch(error => { if (error.code !== "ENOENT") throw error; return ""; })).trim().split("\n").filter(Boolean).map(JSON.parse);
-  return { cwd, execute, calls, requests, tabs, owned, closed, close, messages, delivered, events, hooks, workerReady, workerTab, cutResultChannel: () => cutResultChannel() };
+  const configPath = path.join(dir, "subagents.json");
+  const configure = value => value === undefined
+    ? rm(configPath, { force: true })
+    : writeFile(configPath, value);
+  return { cwd, execute, calls, requests, tabs, owned, closed, close, messages, delivered, events, hooks, warnings, configure, configPath, workerReady, workerTab, cutResultChannel: () => cutResultChannel() };
 }
+
+for (const headless of [true, false]) {
+  test(`read-only dispatch restricts tools and resumed sessions over ${headless ? "headless" : "Herdr"}`, async t => {
+    const f = await herdrFixture(t, { headless });
+    const workflow = { lifecycle: "workflow", workflowId: `readonly-${headless}-${process.pid}`, agentId: "role" };
+    await f.execute({ ...workflow, task: "start" });
+    const result = await f.execute({ ...workflow, task: "review", readOnly: true });
+    assert.equal(result.details.results[0].status, "done");
+    const [initial, review] = await f.calls();
+    assert.equal(initial.readOnly, undefined);
+    assert.equal(review.readOnly, "read,grep,find,ls");
+    assert.ok(review.args.includes("--session"));
+    assert.equal(review.args[review.args.indexOf("--tools") + 1], "read,grep,find,ls");
+    for (const flag of ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-approve"]) assert.ok(review.args.includes(flag), flag);
+    assert.ok(review.args.includes(path.join(root, "child-guard.ts")));
+    await f.execute({ action: "closeWorkflow", workflowId: workflow.workflowId });
+  });
+}
+
+test("read-only named profiles intersect tool permissions, including an empty intersection", async t => {
+  const priorRegistry = Object.getOwnPropertyDescriptor(globalThis, agentProviders);
+  t.after(() => { if (priorRegistry) Object.defineProperty(globalThis, agentProviders, priorRegistry); else delete globalThis[agentProviders]; });
+  globalThis[agentProviders] = new Map([["readonly-test", () => [
+    { name: "narrow-review", description: "review", systemPrompt: "review", tools: ["read", "write"] },
+    { name: "empty-review", description: "review", systemPrompt: "review", tools: ["bash"] },
+  ]]]);
+  const f = await herdrFixture(t, { headless: true, profiles: true });
+  for (const agent of ["narrow-review", "empty-review"]) {
+    assert.equal((await f.execute({ agent, task: "review", readOnly: true })).details.results[0].status, "done");
+  }
+  const [narrow, empty] = await f.calls();
+  assert.equal(narrow.readOnly, "read");
+  assert.equal(narrow.args[narrow.args.indexOf("--tools") + 1], "read");
+  assert.equal(empty.readOnly, "none");
+  assert.ok(empty.args.includes("--no-tools"));
+  assert.ok(!empty.args.includes("--tools"));
+});
+
+test("legacy interactive recovery guards survive reload and require bridge exit proof", async t => {
+  const f = await herdrFixture(t, { headless: true });
+  const workflow = { lifecycle: "workflow", workflowId: `legacy-proof-${process.pid}`, agentId: "role" };
+  await f.execute({ ...workflow, task: "start" });
+  const recordPath = path.join(testAgentDir, "runtime", "subagent-workflows", workflow.workflowId, "workflow.json");
+  const record = JSON.parse(await readFile(recordPath, "utf8"));
+  const proofDir = path.join(path.dirname(recordPath), "old-bridge");
+  await mkdir(proofDir);
+  record.agents.role.herdrRecovery = { backend: "core", dir: proofDir, name: "original-worker" };
+  await writeFile(recordPath, JSON.stringify(record));
+  const before = await readFile(recordPath, "utf8");
+  const reloaded = loadWithFakePi({ profiles: false }).subagent;
+  const execute = params => reloaded.execute("legacy", { cwd: f.cwd, transport: "headless", ...workflow, ...params }, undefined, undefined, { cwd: f.cwd, hasUI: false, modelRegistry: { find() {} } });
+  for (const params of [{ task: "resume" }, { task: "fresh", freshSession: true }, { action: "closeAgent" }, { action: "closeWorkflow" }]) {
+    await assert.rejects(execute(params), /Herdr stop unconfirmed.*original-worker/);
+    assert.equal(await readFile(recordPath, "utf8"), before);
+  }
+  assert.match((await execute({ action: "list" })).content[0].text, /unavailable/);
+  await writeFile(path.join(proofDir, "exit.json"), '{"code":0}');
+  await assert.rejects(execute({ task: "incomplete proof" }), /Herdr stop unconfirmed/);
+  assert.equal((await f.calls()).length, 1, "unconfirmed workers must not overlap a new dispatch");
+  await writeFile(path.join(proofDir, "exit.json"), JSON.stringify({ code: 0, settled: true, aborted: false }));
+  assert.equal((await execute({ task: "resume after exit" })).details.results[0].status, "done");
+  assert.equal(JSON.parse(await readFile(recordPath, "utf8")).agents.role.herdrRecovery, undefined);
+  await execute({ action: "closeWorkflow" });
+});
+
+test("transport schema accepts the execution models and legacy alias in both profile modes", async () => {
+  const { Check } = await import(piRequire.resolve("typebox/value"));
+  for (const profiles of [false, true]) {
+    const { subagent } = loadWithFakePi({ profiles });
+    for (const transport of ["headless", "herdr", "orca", "herdr-tab"]) assert.equal(Check(subagent.parameters, { transport }), true);
+    for (const transport of ["herdr-core", "invalid", null, 1]) assert.equal(Check(subagent.parameters, { transport }), false);
+    assert.equal(subagent.parameters.properties.transport.type, "string");
+    assert.match(subagent.parameters.properties.transport.description, /overrides subagents.json executionModel/);
+  }
+});
+
+test("dispatch uses the configured model, rereads config and honors overrides without duplicate launches", async t => {
+  const f = await herdrFixture(t, { withUI: true });
+  let calls = 0, tabs = 0;
+  const run = async (params, expected) => {
+    const result = await f.execute({ task: "configured worker", transport: undefined, ...params });
+    assert.equal(result.details.results[0].status, "done");
+    assert.equal((await f.calls()).length, ++calls, "dispatch starts exactly one child");
+    if (expected === "herdr") tabs++;
+    assert.equal(f.owned.length, tabs);
+    assert.equal(f.closed.length, tabs, "only owned Herdr tabs need cleanup");
+    return result;
+  };
+  await run({}, "headless"); // Missing config stays headless even in a Herdr terminal.
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  await run({}, "herdr");
+  await run({ transport: "headless" }, "headless");
+  await f.configure(JSON.stringify({ executionModel: "headless" }));
+  await run({}, "headless");
+  await run({ transport: "herdr" }, "herdr");
+  assert.deepEqual(f.warnings, []);
+  await f.configure("{malformed");
+  await run({}, "headless");
+  assert.equal(f.warnings.length, 1);
+  assert.equal(f.warnings[0].type, "warning");
+  assert.match(f.warnings[0].text, /malformed JSON.*using headless/);
+  await run({ transport: "herdr" }, "herdr");
+  assert.equal(f.warnings.length, 1, "explicit override ignores broken config");
+  await f.configure(JSON.stringify({ defaultTransport: "herdr-tab" }));
+  await run({}, "herdr");
+  assert.match(f.warnings.at(-1).text, /defaultTransport.*deprecated/);
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  await run({ transport: "herdr-tab" }, "herdr");
+  assert.match(f.warnings.at(-1).text, /transport herdr-tab.*deprecated/);
+  await run({ transport: "orca" }, "headless");
+  assert.match(f.warnings.at(-1).text, /Orca requires.*using headless/);
+  await f.configure(JSON.stringify({ executionModel: "invalid" }));
+  const before = f.warnings.length;
+  const parallel = await f.execute({ transport: undefined, tasks: [{ task: "one", cwd: f.cwd }, { task: "two", cwd: f.cwd }] });
+  assert.ok(parallel.details.results.every(child => child.status === "done"));
+  assert.equal(f.warnings.length, before + 1, "warn once per batch, not once per worker");
+  assert.equal((await f.calls()).length, calls + 2);
+  assert.equal(f.owned.length, tabs);
+  const background = await f.execute({ transport: undefined, task: "background fallback", background: true });
+  assert.ok(background.details.jobId);
+  await f.delivered;
+  assert.match(f.messages[0].message.content, /1\/1 subagents completed/);
+  assert.equal((await f.calls()).length, calls + 3);
+  assert.equal(f.owned.length, tabs);
+});
+
+test("a blank caller pane does not hide usable Herdr workspace context", async t => {
+  const f = await herdrFixture(t, { context: { HERDR_PANE_ID: " " } });
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  const result = await f.execute({ task: "workspace context", transport: undefined });
+  assert.equal(result.details.results[0].status, "done");
+  assert.equal(f.owned.length, 1);
+  assert.ok(!f.requests.some(request => request.method === "pane.get"));
+  assert.equal(f.requests.find(request => request.method === "layout.apply").params.workspace_id, "work");
+});
+
+test("chains snapshot config while subsequent dispatches and workflow resumes reread it", async t => {
+  const f = await herdrFixture(t);
+  await f.configure(JSON.stringify({ executionModel: "headless" }));
+  let changed = false;
+  const chain = await f.execute({ transport: undefined, chain: [{ task: "first", cwd: f.cwd }, { task: "second", cwd: f.cwd }] }, undefined, () => {
+    if (changed) return;
+    changed = true;
+    writeFileSync(f.configPath, JSON.stringify({ executionModel: "herdr" }));
+  });
+  assert.ok(changed);
+  assert.ok(chain.details.results.every(child => child.status === "done"));
+  assert.equal(f.owned.length, 0, "both steps use the initial headless selection");
+  const role = { transport: undefined, lifecycle: "workflow", workflowId: `config-resume-${process.pid}`, agentId: "role", task: "work" };
+  const first = await f.execute(role);
+  assert.equal(first.details.results[0].status, "done");
+  assert.equal(f.owned.length, 1, "the next dispatch observes the config edit");
+  await f.configure(JSON.stringify({ executionModel: "headless" }));
+  const resumed = await f.execute(role);
+  assert.equal(resumed.details.results[0].status, "done");
+  assert.equal(f.owned.length, 1, "resume observes the new headless selection");
+  const calls = await f.calls();
+  assert.equal(calls.length, 4);
+  assert.ok(calls.at(-1).args.includes("--session"), "changing transport preserves the workflow session");
+  await f.execute({ action: "closeWorkflow", workflowId: role.workflowId });
+});
+
+test("missing Herdr context warns to stderr and still executes headlessly", async t => {
+  const f = await herdrFixture(t, { headless: true });
+  const warnings = [];
+  t.mock.method(console, "error", text => warnings.push(text));
+  await f.configure(JSON.stringify({ executionModel: "herdr" }));
+  const result = await f.execute({ task: "outside Herdr", transport: undefined });
+  assert.equal(result.details.results[0].status, "done");
+  assert.equal((await f.calls()).length, 1);
+  assert.equal(f.requests.length, 0);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /HERDR_SOCKET_PATH.*using headless/);
+});
 
 test("Herdr runs each parallel worker in its own unfocused tab and returns results after cleanup", { timeout: 10000 }, async t => {
   const f = await herdrFixture(t);
@@ -1224,6 +1440,342 @@ test("workflow finalization failure closes its Herdr tab and preserves the error
   await assert.rejects(pending, { code: "EISDIR" });
   assert.deepEqual(f.closed, [f.owned[0].tab_id]);
   assert.equal(f.events.filter(e => e.name === "subagents:metrics-end/v1").length, 1);
+});
+
+const orcaTransport = await jiti.import(path.join(root, "orca-transport.ts"));
+const { createLaunchPermit, claimLaunchPermit, revokeLaunchPermit, LAUNCH_PROTOCOL } = await import("../orca-launch.mjs");
+
+test("Orca executable selection never falls through and never starts the Linux screen reader", () => {
+  const { orcaExecutable, ownedOrcaTerminal } = orcaTransport;
+  assert.equal(orcaExecutable({}, "linux"), "orca-ide");
+  assert.equal(orcaExecutable({ ORCA_DEV_REPO_ROOT: "/dev" }, "linux"), "orca-dev");
+  assert.equal(orcaExecutable({ ORCA_CLI_COMMAND: "/selected/broken", ORCA_DEV_REPO_ROOT: "/dev" }, "linux"), "/selected/broken");
+  const receipt = { _meta: { runtimeId: "runtime" }, result: { terminal: { handle: "term_owned", incarnationId: "incarnation", executionHostId: "local", worktreeId: "work" } } };
+  assert.deepEqual(ownedOrcaTerminal(receipt, "runtime", "work"), { handle: "term_owned" });
+  for (const [runtime, work] of [["changed", "work"], ["runtime", "other"]]) assert.throws(() => ownedOrcaTerminal(receipt, runtime, work), /foreign/);
+  delete receipt.result.terminal.incarnationId;
+  assert.deepEqual(ownedOrcaTerminal(receipt, "runtime", "work"), { handle: "term_owned" });
+});
+
+async function orcaFixture(t, scenario = "normal") {
+  const f = await herdrFixture(t, { headless: true, withUI: true });
+  const cli = path.join(f.cwd, "orca-cli");
+  const log = path.join(f.cwd, "orca-calls");
+  await copyFile(path.join(root, "tests", "fixtures", "orca-cli.mjs"), cli);
+  await chmod(cli, 0o700);
+  const values = { ORCA_CLI_COMMAND: cli, ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "caller-chat", ORCA_TEST_LOG: log, ORCA_TEST_CASE: scenario };
+  const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+  Object.assign(process.env, values);
+  t.after(() => { for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+  return { ...f, log, execute: (params, ...args) => f.execute({ transport: "orca", ...params }, ...args),
+    cliCalls: async () => (await readFile(log, "utf8")).trim().split("\n").map(JSON.parse) };
+}
+
+test("Orca structured callers launch unfocused interactive workers with bridge-only results and resume flags", async t => {
+  const f = await orcaFixture(t);
+  const workflow = { lifecycle: "workflow", workflowId: `orca-resume-${process.pid}`, agentId: "role", task: "review", model: "stub/model", readOnly: true, maxTokens: 200 };
+  for (let i = 0; i < 2; i++) {
+    const result = await f.execute(workflow);
+    assert.equal(result.details.results[0].status, "done", result.content[0].text);
+    assert.equal(result.details.results[0].output, "stub result");
+    assert.equal(result.details.results[0].usage.output, 3);
+  }
+  const calls = await f.calls();
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.ok(!call.args.includes("--mode")); assert.ok(!call.args.includes("-p"));
+    assert.ok(call.args.includes(path.join(root, "herdr-bridge.ts")));
+    assert.ok(call.args.includes(path.join(root, "child-guard.ts")));
+    assert.ok(call.args.includes(path.join(root, "max-tokens-override.ts")));
+    assert.equal(call.readOnly, "read,grep,find,ls"); assert.equal(call.maxTokens, "100");
+  }
+  assert.ok(calls[1].args.includes("--session"));
+  const cli = await f.cliCalls();
+  const creates = cli.filter(args => args[1] === "create"), closes = cli.filter(args => args[1] === "close");
+  assert.equal(creates.length, 2); assert.equal(closes.length, 2);
+  for (const args of creates) {
+    assert.ok(!args.includes("--focus")); assert.ok(args.includes("identity:caller"));
+    const command = args[args.indexOf("--command") + 1];
+    assert.doesNotMatch(command, /Task:|review|PI_SUBAGENT|MAX_TOKENS/);
+  }
+  assert.ok(!cli.some(args => args[1] === "send" || args[1] === "list"));
+  await f.execute({ action: "closeWorkflow", workflowId: workflow.workflowId });
+});
+
+test("Orca cancel stops a background worker before delivering its result", async t => {
+  const f = await orcaFixture(t);
+  const started = await f.execute({ task: "hold", background: true });
+  await f.workerReady;
+  await f.execute({ action: "cancel", jobId: started.details.jobId });
+  await f.delivered;
+  assert.match(f.messages[0].message.content, /aborted|cancelled/i);
+  const closes = (await f.cliCalls()).filter(args => args[1] === "close");
+  assert.deepEqual(closes.map(args => args[args.indexOf("--terminal") + 1]), ["term_1"]);
+});
+
+for (const action of ["closeAgent", "closeWorkflow"]) {
+  test(`Orca ${action} waits for observed process exit and closes only its owned handle`, async t => {
+    const f = await orcaFixture(t);
+    const workflow = { lifecycle: "workflow", workflowId: `orca-${action}-${process.pid}`, agentId: "role" };
+    const pending = f.execute({ ...workflow, task: "hold" });
+    await f.workerReady;
+    const recordPath = path.join(testAgentDir, "runtime", "subagent-workflows", workflow.workflowId, "workflow.json");
+    const record = JSON.parse(await readFile(recordPath, "utf8"));
+    const proof = record.agents.role.orcaRecovery;
+    assert.ok(proof?.dir, "recovery is durable before Pi can begin");
+    const result = await f.execute({ ...workflow, action });
+    const worker = await pending;
+    assert.equal(worker.details.results[0].status, "aborted");
+    const closes = (await f.cliCalls()).filter(args => args[1] === "close");
+    assert.deepEqual(closes.map(args => args[args.indexOf("--terminal") + 1]), ["term_1"]);
+    assert.doesNotMatch(result.content[0].text, /unconfirmed/);
+    if (action !== "closeWorkflow") await f.execute({ action: "closeWorkflow", workflowId: workflow.workflowId });
+  });
+}
+
+test("Orca preflight failures fall back once, but allocation uncertainty never retries headlessly", async t => {
+  const f = await orcaFixture(t, "unavailable");
+  assert.equal((await f.execute({ task: "fallback" })).details.results[0].status, "done");
+  assert.equal((await f.calls()).length, 1);
+  assert.match(f.warnings[0].text, /Orca unavailable before launch[\s\S]*using headless/);
+  process.env.ORCA_TEST_CASE = "lost-receipt";
+  const result = await f.execute({ task: "must not retry" });
+  assert.equal(result.details.results[0].status, "failed");
+  assert.match(result.content[0].text, /allocation response lost/);
+  assert.equal((await f.calls()).length, 1, "no child start without an authenticated allocation receipt");
+  assert.equal((await f.cliCalls()).filter(args => args[1] === "create").length, 1);
+  assert.match(result.details.results[0].cleanupWarning, /no terminal IDs were guessed/);
+});
+
+test("Orca refuses a successful process exit without Pi settlement proof", async t => {
+  const f = await orcaFixture(t);
+  const result = await f.execute({ task: "no settlement" });
+  assert.equal(result.details.results[0].status, "failed");
+  assert.equal(result.details.results[0].output, "stub result", "partial bridge output is retained, not inferred from the TUI");
+  assert.equal((await f.calls()).length, 1);
+  assert.equal((await f.cliCalls()).filter(args => args[1] === "close").length, 1);
+});
+
+test("Orca recovery persistence failure prevents any terminal allocation", async () => {
+  const calls = [];
+  const dispatch = new orcaTransport.OrcaDispatch(async args => {
+    calls.push(args);
+    assert.deepEqual(args, ["worktree", "current"]);
+    return { _meta: { runtimeId: "runtime" }, result: { worktree: { hostId: "local", id: "work", identity: { key: "caller" } } } };
+  });
+  await dispatch.prepare();
+  let proof;
+  try {
+    await assert.rejects(dispatch.run({ command: process.execPath, args: [], env: {}, cwd: os.tmpdir() }, new AbortController().signal,
+      { stdout() {}, stderr() {} }, async saved => { proof = saved; throw Error("registry not writable"); }), /registry not writable/);
+    assert.equal(calls.length, 1);
+    assert.equal(dispatch.terminationUnconfirmed, false);
+    assert.equal(await orcaTransport.orcaWorkerStopped(proof), true);
+    if (proof.localBoot) {
+      assert.equal(await orcaTransport.orcaWorkerStopped({ dir: "/missing-orca-proof", name: "worker", localBoot: proof.localBoot }), false);
+      assert.equal(await orcaTransport.orcaWorkerStopped({ dir: "/missing-orca-proof", name: "worker", localBoot: { ...proof.localBoot, boot: "previous-boot" } }), true);
+      assert.equal(await orcaTransport.orcaWorkerStopped({ dir: "/missing-orca-proof", name: "worker", localBoot: { machine: "foreign-host", boot: "previous-boot" } }), false);
+    }
+  } finally { await dispatch.cleanup(); }
+});
+
+test("Orca socket lease loss stops the child and records observed exit without terminal APIs", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pi-orca-lease-"));
+  const channel = path.join(dir, "lease.sock");
+  createLaunchPermit(dir);
+  const server = createServer();
+  server.listen(channel); await once(server, "listening");
+  const connection = once(server, "connection");
+  const runner = spawn(process.execPath, [path.join(root, "orca-worker.mjs"), channel], {
+    env: { ...process.env, ORCA_TERMINAL_HANDLE: "term_owned" }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  const done = once(runner, "close");
+  t.after(async () => { runner.kill("SIGTERM"); await done; await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true }); });
+  runner.stderr.resume();
+  const [peer] = await connection;
+  peer.on("error", () => {});
+  const reader = createInterface({ input: peer });
+  const [raw] = await once(reader, "line");
+  assert.equal(JSON.parse(raw).handle, "term_owned");
+  const ready = once(runner.stdout, "data");
+  peer.write(JSON.stringify({ type: "start", command: process.execPath,
+    args: ["-e", "console.log('started'); setInterval(() => {}, 1000)"], cwd: dir, env: {}, stoppedPath: path.join(dir, "stopped") }) + "\n");
+  await ready;
+  peer.destroy();
+  await done;
+  assert.equal(await orcaTransport.orcaWorkerStopped({ dir, name: "worker" }), true);
+});
+
+test("Orca cleanup refuses a stale runtime without relisting a replacement handle", async t => {
+  const f = await orcaFixture(t, "changed-runtime");
+  const result = await f.execute({ task: "normal" });
+  assert.equal(result.details.results[0].status, "done");
+  assert.match(result.details.results[0].cleanupWarning, /runtime changed/);
+  assert.ok(!(await f.cliCalls()).some(args => args[1] === "close" || args[1] === "list"));
+});
+
+test("persisted Orca recovery ignores bridge claims and stale IDs until the runner proves exit", async t => {
+  const f = await herdrFixture(t, { headless: true });
+  const workflow = { lifecycle: "workflow", workflowId: `orca-proof-${process.pid}`, agentId: "role" };
+  await f.execute({ ...workflow, task: "start" });
+  const recordPath = path.join(testAgentDir, "runtime", "subagent-workflows", workflow.workflowId, "workflow.json");
+  const record = JSON.parse(await readFile(recordPath, "utf8"));
+  const dir = path.join(path.dirname(recordPath), "orca-proof"); await mkdir(dir);
+  record.agents.role.orcaRecovery = { dir, name: "original-orca-worker", handle: "stale-id" };
+  record.agents.role.terminationUnconfirmed = true;
+  await writeFile(recordPath, JSON.stringify(record));
+  await writeFile(path.join(dir, "exit.json"), JSON.stringify({ code: 0, settled: true, aborted: false }));
+  const before = await readFile(recordPath, "utf8");
+  const reloaded = loadWithFakePi({ profiles: false }).subagent;
+  const execute = params => reloaded.execute("recovery", { cwd: f.cwd, transport: "headless", ...workflow, ...params }, undefined, undefined, { cwd: f.cwd, hasUI: false, modelRegistry: { find() {} } });
+  for (const params of [{ task: "resume" }, { task: "fresh", freshSession: true }, { action: "closeAgent" }, { action: "closeWorkflow" }]) {
+    await assert.rejects(execute(params), /Orca stop unconfirmed.*original-orca-worker/);
+    assert.equal(await readFile(recordPath, "utf8"), before);
+  }
+  await writeFile(path.join(dir, "stopped"), "");
+  assert.equal((await execute({ task: "resume" })).details.results[0].status, "done");
+  assert.equal(JSON.parse(await readFile(recordPath, "utf8")).agents.role.orcaRecovery, undefined);
+  await execute({ action: "closeWorkflow" });
+});
+
+
+for (const winner of ["recovery", "runner"]) {
+  test(`Orca launch authorization has exactly one winner: ${winner}`, async t => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "orca-permit-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    createLaunchPermit(dir);
+    const proof = { dir, name: "not yet allocated", launchProtocol: LAUNCH_PROTOCOL };
+    if (winner === "recovery") {
+      assert.equal(await orcaTransport.orcaWorkerStopped(proof), true);
+      assert.equal(claimLaunchPermit(dir), false, "late runner cannot spawn");
+      assert.equal(await orcaTransport.orcaWorkerStopped(proof), true, "revocation is durable");
+    } else {
+      assert.equal(claimLaunchPermit(dir), true);
+      assert.equal(await orcaTransport.orcaWorkerStopped(proof), false, "claim is not exit proof");
+      assert.equal(revokeLaunchPermit(dir), false);
+      assert.equal(existsSync(path.join(dir, "stopped")), false);
+      await writeFile(path.join(dir, "stopped"), "");
+      assert.equal(await orcaTransport.orcaWorkerStopped(proof), true);
+    }
+  });
+}
+
+test("Orca permit revocation survives interruption before writing stopped; missing authorization fails closed", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orca-revoked-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const proof = { dir, name: "worker", launchProtocol: LAUNCH_PROTOCOL };
+  assert.equal(await orcaTransport.orcaWorkerStopped(proof), false);
+  createLaunchPermit(dir);
+  const { rename } = await import("node:fs/promises");
+  await rename(path.join(dir, "permit"), path.join(dir, "revoked"));
+  assert.equal(await orcaTransport.orcaWorkerStopped(proof), true);
+  assert.equal(claimLaunchPermit(dir), false);
+});
+
+test("Orca late runner refuses a queued start frame after recovery revoked authorization", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orca-late-"));
+  const channel = path.join(dir, "lease.sock"), spawned = path.join(dir, "unexpected-child");
+  createLaunchPermit(dir);
+  const server = createServer();
+  server.listen(channel); await once(server, "listening");
+  const connection = once(server, "connection");
+  const runner = spawn(process.execPath, [path.join(root, "orca-worker.mjs"), channel], { stdio: "ignore" });
+  const done = once(runner, "close");
+  t.after(async () => { runner.kill(); await done; await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true }); });
+  const [peer] = await connection;
+  peer.on("error", () => {});
+  const reader = createInterface({ input: peer });
+  await once(reader, "line");
+  assert.equal(await orcaTransport.orcaWorkerStopped({ dir, name: "worker", launchProtocol: LAUNCH_PROTOCOL }), true);
+  peer.write(JSON.stringify({ type: "start", command: process.execPath, args: ["-e", `require('fs').writeFileSync(${JSON.stringify(spawned)}, 'bad')`], cwd: dir, env: {} }) + "\n");
+  await done;
+  assert.equal(existsSync(spawned), false);
+});
+
+test("workflow transcript discovery rejects out-of-scope, malformed and wrong-schema files", async t => {
+  const { recoverWorkflowSession } = await jiti.import(path.join(root, "workflow-session.ts"));
+  const { symlink } = await import("node:fs/promises");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orca-session-discovery-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const scoped = path.join(dir, "sessions"); await mkdir(scoped);
+  const header = { type: "session", version: 3, id: "valid", timestamp: new Date().toISOString(), cwd: dir };
+  const message = { type: "message", id: "m1", parentId: null, timestamp: header.timestamp, message: { role: "user", content: "prior conversation" } };
+  const transcript = (h = header, m = message) => [h, m].map(JSON.stringify).join("\n") + "\n";
+  const outside = path.join(dir, "outside.jsonl"); await writeFile(outside, transcript());
+  await symlink(outside, path.join(scoped, "link.jsonl"));
+  await writeFile(path.join(scoped, "bridge.jsonl"), JSON.stringify({ type: "message_end", message: message.message }));
+  await writeFile(path.join(scoped, "wrong-cwd.jsonl"), transcript({ ...header, cwd: "/different" }));
+  await writeFile(path.join(scoped, "broken-message.jsonl"), transcript(header, { ...message, message: { role: "assistant" } }));
+  await writeFile(path.join(scoped, "truncated.jsonl"), transcript() + '{"type":');
+  assert.equal(await recoverWorkflowSession(scoped, dir), undefined);
+  const valid = path.join(scoped, "actual.jsonl"); await writeFile(valid, transcript());
+  assert.equal(await recoverWorkflowSession(scoped, dir), valid);
+  const linkedCwd = path.join(dir, "linked-cwd");
+  await symlink(dir, linkedCwd);
+  assert.equal(await recoverWorkflowSession(scoped, linkedCwd), valid);
+  await writeFile(valid, transcript({ ...header, cwd: linkedCwd }));
+  assert.equal(await recoverWorkflowSession(scoped, dir), valid);
+});
+
+test("first-dispatch crash recovers the real conversation after stop proof and extension reload", async t => {
+  const f = await orcaFixture(t);
+  const workflow = { lifecycle: "workflow", workflowId: `orca-first-crash-${process.pid}`, agentId: "role" };
+  await f.execute({ ...workflow, task: "original conversation" });
+  const recordPath = path.join(testAgentDir, "runtime", "subagent-workflows", workflow.workflowId, "workflow.json");
+  const record = JSON.parse(await readFile(recordPath, "utf8"));
+  const transcript = record.agents.role.sessionFile;
+  const original = await readFile(transcript, "utf8");
+  const dir = path.join(path.dirname(recordPath), "crash-proof"); await mkdir(dir);
+  record.agents.role.orcaRecovery = { dir, name: "claimed original worker", launchProtocol: LAUNCH_PROTOCOL };
+  record.agents.role.status = "running";
+  delete record.agents.role.sessionFile;
+  await writeFile(path.join(dir, "claimed"), "");
+  await writeFile(recordPath, JSON.stringify(record));
+  // A bridge-local session must never be mistaken for the actual Pi conversation.
+  await mkdir(path.join(dir, "session"));
+  await writeFile(path.join(dir, "session", "wrong.jsonl"), original);
+  await writeFile(path.join(record.agents.role.sessionDir, "zzz-invalid.jsonl"), '{"type":"session"}\n');
+  const reloaded = loadWithFakePi({ profiles: false }).subagent;
+  const execute = params => reloaded.execute("reloaded", { cwd: f.cwd, transport: "headless", ...workflow, ...params }, undefined, undefined, { cwd: f.cwd, hasUI: false, modelRegistry: { find() {} } });
+  await assert.rejects(execute({ task: "resume" }), /Orca stop unconfirmed/);
+  await writeFile(path.join(dir, "stopped"), "");
+  assert.equal((await execute({ task: "resume" })).details.results[0].status, "done");
+  const call = (await f.calls()).at(-1);
+  assert.equal(call.args[call.args.indexOf("--session") + 1], transcript);
+  assert.equal(call.resumedSession, original, "resumed child reads its actual prior conversation");
+  assert.equal(JSON.parse(await readFile(recordPath, "utf8")).agents.role.sessionFile, transcript, "invalid neighboring files never replace the recovered session");
+  assert.equal(await readFile(transcript, "utf8"), original, "original conversation remains intact");
+  await execute({ action: "closeWorkflow" });
+});
+
+test("closeWorkflow reconciles late Orca stop proof after final metadata writes fail", { timeout: 15000 }, async t => {
+  const f = await orcaFixture(t);
+  const workflow = { lifecycle: "workflow", workflowId: `orca-late-proof-${process.pid}`, agentId: "role" };
+  const pending = f.execute({ ...workflow, task: "lose runner on signal" });
+  await f.workerReady;
+  const recordPath = path.join(testAgentDir, "runtime", "subagent-workflows", workflow.workflowId, "workflow.json");
+  const record = JSON.parse(await readFile(recordPath, "utf8"));
+  const block = `${recordPath}.${process.pid}.tmp`;
+  await mkdir(block);
+  t.after(() => rm(block, { recursive: true, force: true }));
+  process.kill((await f.calls())[0].pid, "SIGUSR1");
+  await assert.rejects(pending, { code: "EISDIR" });
+  await assert.rejects(f.execute({ ...workflow, action: "closeWorkflow" }), /Orca stop unconfirmed/);
+  await rm(block, { recursive: true });
+  await writeFile(path.join(record.agents.role.orcaRecovery.dir, "stopped"), "");
+  const closed = await f.execute({ ...workflow, action: "closeWorkflow" });
+  assert.match(closed.content[0].text, /Closed workflow/);
+  assert.equal(existsSync(recordPath), false);
+});
+
+test("Orca exact-handle close refuses staleness atomically and never closes a replacement", async t => {
+  const f = await orcaFixture(t, "stale-handle");
+  const result = await f.execute({ task: "normal" });
+  assert.equal(result.details.results[0].status, "done");
+  assert.match(result.details.results[0].cleanupWarning, /terminal_handle_stale/);
+  const calls = await f.cliCalls();
+  assert.deepEqual(calls.filter(args => args[1] === "close").map(args => args[args.indexOf("--terminal") + 1]), ["term_1"]);
+  assert.equal(calls.some(args => args[1] === "list"), false);
 });
 
 test("extensions load in Pi", { skip: spawnSync("sh", ["-lc", "command -v pi"]).status !== 0 }, () => {
