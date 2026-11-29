@@ -25,6 +25,10 @@ The parent model calls `subagent` in one of these modes:
 { action: "closeWorkflow", workflowId: "workflow-123" }
 ```
 
+### Read-only reviewers
+
+Set `readOnly: true` on either transport to allow only `read`, `grep`, `find`, and `ls`, intersected with any named profile allowlist. A profile with no matching tools gets no tools. The extension blocks other tool calls and disables extension discovery, MCP, skills, and prompt templates, loading only its own child helpers. This prevents model-invoked shell, file, and hosting writes; it is not an OS sandbox. Models that require a user extension may be unavailable in this mode.
+
 ### Background runs
 
 Single, parallel (`tasks`), and chain calls accept `background: true`. The tool returns a job id at once, so the parent can keep working or answer the user. One job covers the whole call: cancelling it stops every child in the batch or chain, and once the last child ends, the combined result is posted to the session as a `subagent-background-result` follow-up message that wakes the parent.
@@ -76,6 +80,8 @@ With `herdr` selected, **Herdr TUI 0.9.5** (local Unix socket, protocol 22) give
 The tab streams assistant text as it is generated, even when the worker does not use tools. It also shows tool names and diagnostics. It is for observation only: steer or cancel work from the parent Pi session, not from the worker tab. Pi closes only the tab it created and reports the result in the parent. Closing a worker tab yourself interrupts the worker. After an ambiguous launch, Pi checks for the exact owned tab for up to four seconds and never starts a second copy headlessly. A tab created after that window may need manual cleanup; cleanup warnings are separate from the worker outcome. Herdr Desktop/Core is not supported. Fallback happens only when the required context is absent, before launch. Once Herdr is selected, socket, allocation or worker errors fail the dispatch rather than retrying headlessly, preventing duplicate execution.
 
 If the result channel drops after launch, Pi waits up to seven seconds for evidence that the worker exited. A closed tab is not proof of exit. If Pi cannot confirm termination, the workflow role remains unavailable and its saved session is left intact: neither redispatch (including `freshSession`) nor workflow cleanup can clear that guard. Verify the worker is stopped before recovering the role manually.
+
+Workflow recovery records from the earlier interactive Herdr/Core transport remain protected after migration: neither redispatch (including headless and `freshSession`) nor workflow cleanup can discard an unconfirmed worker. Quit the original Pi gracefully so its bridge records exit, or verify a reboot of the same Linux host, then retry. Recovery only reads saved proof; it never closes a persisted terminal or pane ID. The interactive/Core launcher is not used by the new execution models.
 
 Parallel mode is used only when the parent explicitly supplies `tasks`. Limits are 8 tasks, 4 concurrent tasks, and 30 minutes per child. Each child's model-visible reason, diagnostics, and output share a 50 KB budget.
 

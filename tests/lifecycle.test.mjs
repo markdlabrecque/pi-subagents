@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-const inheritedChildEnv = Object.fromEntries(["PI_SUBAGENT_CHILD", "PI_WORKFLOW_ID", "PI_WORKFLOW_ROLE", ...Object.keys(process.env).filter(key => key.startsWith("HERDR_"))].map(key => [key, process.env[key]]));
+const inheritedChildEnv = Object.fromEntries(["PI_SUBAGENT_CHILD", "PI_WORKFLOW_ID", "PI_WORKFLOW_ROLE", ...Object.keys(process.env).filter(key => key.startsWith("HERDR_") || key.startsWith("HC_") || key === "PI_SUBAGENT_READ_ONLY_TOOLS")].map(key => [key, process.env[key]]));
 for (const key of Object.keys(inheritedChildEnv)) delete process.env[key];
 test.after(() => { for (const [key, value] of Object.entries(inheritedChildEnv)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
 const root = path.resolve(import.meta.dirname, "..");
@@ -40,12 +40,14 @@ test.after(async () => {
   await rm(testAgentDir, { recursive: true, force: true });
 });
 
-async function hookFixture(t) {
+async function hookFixture(t, readOnly) {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-unguarded-child-"));
   const coord = path.join(cwd, "coord");
   await mkdir(coord);
-  const saved = { PI_SUBAGENT_ID: process.env.PI_SUBAGENT_ID, PI_SUBAGENT_COORD_DIR: process.env.PI_SUBAGENT_COORD_DIR, PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD };
+  const saved = { PI_SUBAGENT_ID: process.env.PI_SUBAGENT_ID, PI_SUBAGENT_COORD_DIR: process.env.PI_SUBAGENT_COORD_DIR, PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD, PI_SUBAGENT_READ_ONLY_TOOLS: process.env.PI_SUBAGENT_READ_ONLY_TOOLS };
   Object.assign(process.env, { PI_SUBAGENT_ID: "stage-two", PI_SUBAGENT_COORD_DIR: coord, PI_SUBAGENT_CHILD: "1" });
+  if (readOnly === undefined) delete process.env.PI_SUBAGENT_READ_ONLY_TOOLS;
+  else process.env.PI_SUBAGENT_READ_ONLY_TOOLS = readOnly;
   t.after(async () => {
     for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     await rm(cwd, { recursive: true, force: true });
@@ -109,6 +111,14 @@ test("nested delegation remains blocked without ownership coordination", async t
   assert.equal(decision?.block, true);
   assert.match(decision.reason, /sub.?subagents|nested|cannot delegate/i);
 });
+for (const allowed of ["read,grep,find,ls", "read", "none"]) {
+  test(`read-only child enforces its allowlist (${allowed}) even for resumed tools`, async t => {
+    const f = await hookFixture(t, allowed);
+    for (const tool of ["read", "grep", "find", "ls", "bash", "edit", "write", "subagent", "herdr_pane", "custom_tool"]) {
+      assert.equal((await f.call(tool, {}, "resumed"))?.block === true, !allowed.split(",").includes(tool), tool);
+    }
+  });
+}
 const maxTokensOverride = await jiti.import(path.join(root, "max-tokens-override.ts"));
 
 function registerProfiles(pi) {
@@ -869,6 +879,7 @@ async function herdrFixture(t, options = {}) {
   await usePiStub(t, dir, `const task = args.at(-1).slice(6);
 fs.appendFileSync(path.join(process.cwd(), 'calls'), JSON.stringify({ args, cwd: process.cwd(), pane: env.HERDR_PANE_ID, tab: env.HERDR_TAB_ID,
   child: env.PI_SUBAGENT_CHILD, maxTokens: env.PI_SUBAGENT_MAX_TOKENS, workflow: env.PI_WORKFLOW_ID, role: env.PI_WORKFLOW_ROLE, pid: process.pid,
+  readOnly: env.PI_SUBAGENT_READ_ONLY_TOOLS,
   prompt }) + '\\n');
 if (task === 'delayed stop') process.on('SIGTERM', () => setTimeout(() => {
   fs.writeFileSync(path.join(process.cwd(), 'stopped'), 'clean exit');
@@ -958,7 +969,7 @@ if (task === 'stream text') {
   });
   let ready;
   const workerReady = new Promise(resolve => { ready = resolve; });
-  const { subagent, handlers: hooks, messages, delivered } = loadWithFakePi({ profiles: false, onEvent(name, data) {
+  const { subagent, handlers: hooks, messages, delivered } = loadWithFakePi({ profiles: options.profiles ?? false, onEvent(name, data) {
     events.push({ name, data });
     if (name === "pi:activity/v1" && data.progress?.label === "read") ready();
   } });
@@ -976,6 +987,70 @@ if (task === 'stream text') {
     : writeFile(configPath, value);
   return { cwd, execute, calls, requests, tabs, owned, closed, close, messages, delivered, events, hooks, warnings, configure, configPath, workerReady, workerTab, cutResultChannel: () => cutResultChannel() };
 }
+
+for (const headless of [true, false]) {
+  test(`read-only dispatch restricts tools and resumed sessions over ${headless ? "headless" : "Herdr"}`, async t => {
+    const f = await herdrFixture(t, { headless });
+    const workflow = { lifecycle: "workflow", workflowId: `readonly-${headless}-${process.pid}`, agentId: "role" };
+    await f.execute({ ...workflow, task: "start" });
+    const result = await f.execute({ ...workflow, task: "review", readOnly: true });
+    assert.equal(result.details.results[0].status, "done");
+    const [initial, review] = await f.calls();
+    assert.equal(initial.readOnly, undefined);
+    assert.equal(review.readOnly, "read,grep,find,ls");
+    assert.ok(review.args.includes("--session"));
+    assert.equal(review.args[review.args.indexOf("--tools") + 1], "read,grep,find,ls");
+    for (const flag of ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-approve"]) assert.ok(review.args.includes(flag), flag);
+    assert.ok(review.args.includes(path.join(root, "child-guard.ts")));
+    await f.execute({ action: "closeWorkflow", workflowId: workflow.workflowId });
+  });
+}
+
+test("read-only named profiles intersect tool permissions, including an empty intersection", async t => {
+  const priorRegistry = Object.getOwnPropertyDescriptor(globalThis, agentProviders);
+  t.after(() => { if (priorRegistry) Object.defineProperty(globalThis, agentProviders, priorRegistry); else delete globalThis[agentProviders]; });
+  globalThis[agentProviders] = new Map([["readonly-test", () => [
+    { name: "narrow-review", description: "review", systemPrompt: "review", tools: ["read", "write"] },
+    { name: "empty-review", description: "review", systemPrompt: "review", tools: ["bash"] },
+  ]]]);
+  const f = await herdrFixture(t, { headless: true, profiles: true });
+  for (const agent of ["narrow-review", "empty-review"]) {
+    assert.equal((await f.execute({ agent, task: "review", readOnly: true })).details.results[0].status, "done");
+  }
+  const [narrow, empty] = await f.calls();
+  assert.equal(narrow.readOnly, "read");
+  assert.equal(narrow.args[narrow.args.indexOf("--tools") + 1], "read");
+  assert.equal(empty.readOnly, "none");
+  assert.ok(empty.args.includes("--no-tools"));
+  assert.ok(!empty.args.includes("--tools"));
+});
+
+test("legacy interactive recovery guards survive reload and require bridge exit proof", async t => {
+  const f = await herdrFixture(t, { headless: true });
+  const workflow = { lifecycle: "workflow", workflowId: `legacy-proof-${process.pid}`, agentId: "role" };
+  await f.execute({ ...workflow, task: "start" });
+  const recordPath = path.join(testAgentDir, "runtime", "subagent-workflows", workflow.workflowId, "workflow.json");
+  const record = JSON.parse(await readFile(recordPath, "utf8"));
+  const proofDir = path.join(path.dirname(recordPath), "old-bridge");
+  await mkdir(proofDir);
+  record.agents.role.herdrRecovery = { backend: "core", dir: proofDir, name: "original-worker" };
+  await writeFile(recordPath, JSON.stringify(record));
+  const before = await readFile(recordPath, "utf8");
+  const reloaded = loadWithFakePi({ profiles: false }).subagent;
+  const execute = params => reloaded.execute("legacy", { cwd: f.cwd, transport: "headless", ...workflow, ...params }, undefined, undefined, { cwd: f.cwd, hasUI: false, modelRegistry: { find() {} } });
+  for (const params of [{ task: "resume" }, { task: "fresh", freshSession: true }, { action: "closeAgent" }, { action: "closeWorkflow" }]) {
+    await assert.rejects(execute(params), /Herdr stop unconfirmed.*original-worker/);
+    assert.equal(await readFile(recordPath, "utf8"), before);
+  }
+  assert.match((await execute({ action: "list" })).content[0].text, /unavailable/);
+  await writeFile(path.join(proofDir, "exit.json"), '{"code":0}');
+  await assert.rejects(execute({ task: "incomplete proof" }), /Herdr stop unconfirmed/);
+  assert.equal((await f.calls()).length, 1, "unconfirmed workers must not overlap a new dispatch");
+  await writeFile(path.join(proofDir, "exit.json"), JSON.stringify({ code: 0, settled: true, aborted: false }));
+  assert.equal((await execute({ task: "resume after exit" })).details.results[0].status, "done");
+  assert.equal(JSON.parse(await readFile(recordPath, "utf8")).agents.role.herdrRecovery, undefined);
+  await execute({ action: "closeWorkflow" });
+});
 
 test("transport schema accepts the execution models and legacy alias in both profile modes", async () => {
   const { Check } = await import(piRequire.resolve("typebox/value"));
