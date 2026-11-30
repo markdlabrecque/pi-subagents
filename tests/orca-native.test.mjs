@@ -489,6 +489,83 @@ for (const outcome of ["succeeded", "failed", "cancelled", "interrupted", "aband
   });
 }
 
+for (const outcome of ["succeeded", "failed"]) test(`first ${outcome} accepted Task report is captured despite output transport failure and survives restart`, async t => {
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") return receipt(outcome);
+    if (args[1] === "worker-read") throw Error("output source transport unavailable");
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [{ id: "task_stage1", result: JSON.stringify({ provenance: "worker_report", dispatchId: "ctx_stage1", outcome, body: "independent accepted report" }) }] } };
+  });
+  await f.adapter.start(request);
+  const first = await f.adapter.reconcile(request.requestId);
+  assert.equal(first.evidence.output.incomplete, true); assert.equal(first.observations.output.value.source, "output");
+  assert.match(first.observations.output.value.error, /output source transport/);
+  assert.equal(first.evidence.report.incomplete, false);
+  assert.equal(JSON.parse(first.evidence.report.value.result).body, "independent accepted report");
+  assert.equal(first.state.assignment, outcome); assert.equal(first.state.liveness, "live", "output transport cannot erase validated native status");
+  assert.equal(first.state.resultAvailability, "available");
+  const restarted = new OrcaAdapter(f.root, f.cli);
+  assert.deepEqual((await restarted.get(request.requestId)).evidence.report, first.evidence.report);
+  const refreshed = await restarted.reconcile(request.requestId);
+  assert.deepEqual(refreshed.evidence.report, first.evidence.report); assert.equal(refreshed.observations.output.incomplete, true);
+  assert.equal(f.calls.filter(c => c.args[1] === "task-list").length, 2);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("invalid native status never authorizes independent output or accepted-report lookup", async t => {
+  for (const kind of ["refused", "foreign"]) {
+    const f = await fixture(t, args => {
+      if (args[1] === "worker-show") {
+        const reply = receipt("succeeded");
+        if (kind === "refused") reply.ok = false; else reply.result.dispatch.id = "ctx_foreign";
+        return reply;
+      }
+    });
+    await f.adapter.start(request); const saved = await f.adapter.reconcile(request.requestId);
+    assert.equal(saved.state.liveness, "unknown"); assert.equal(saved.observations.error.value.source, "status");
+    assert.equal(saved.identity.dispatchId, "ctx_stage1"); assert.equal(saved.evidence.report, undefined);
+    assert.equal(f.calls.filter(c => ["worker-read", "task-list"].includes(c.args[1])).length, 0);
+  }
+});
+
+test("Task-report transport failure preserves independently captured terminal output", async t => {
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") return receipt("succeeded");
+    if (args[1] === "worker-read") return { ok: true, result: { dispatchId: "ctx_stage1", transcript: { messages: [{ text: "available independent output" }], limited: false } } };
+    if (args[1] === "task-list") throw Error("Task-report source unavailable");
+  });
+  await f.adapter.start(request); const saved = await f.adapter.reconcile(request.requestId);
+  assert.equal(saved.evidence.output.value.result.transcript.messages[0].text, "available independent output");
+  assert.equal(saved.evidence.output.incomplete, false); assert.equal(saved.observations.report.incomplete, true);
+  assert.equal(saved.observations.report.value.source, "report"); assert.equal(saved.state.liveness, "live");
+  const restarted = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+  assert.deepEqual(restarted.evidence.output, saved.evidence.output);
+  assert.deepEqual(restarted.observations.report, saved.observations.report);
+});
+
+for (const point of ["capture", "status"]) test(`report ${point} persistence failure after output transport error still blocks handoff`, async t => {
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") return receipt("succeeded");
+    if (args[1] === "worker-read") throw Error("output source unavailable");
+  });
+  await f.adapter.start(request);
+  const method = point === "capture" ? "link" : "rename", original = fs[method];
+  t.mock.method(fs, method, async (source, target) => {
+    if (String(target).endsWith(point === "capture" ? "/capture-report-1.json" : "/status.json")) throw Object.assign(Error("injected report persistence failure"), { code: "EIO" });
+    return original(source, target);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(f.adapter.reconcile(request.requestId), /injected report persistence failure/);
+    const restarted = new OrcaAdapter(f.root, f.cli), saved = await restarted.get(request.requestId);
+    assert.equal(saved.identity.dispatchId, "ctx_stage1"); assert.ok(saved.evidence.start);
+    assert.equal(saved.state.assignment, "in_progress", "failed persistence does not publish terminal handoff state");
+    if (point === "status") assert.equal(saved.evidence.report.incomplete, false, "already-published accepted capture survives later snapshot failure");
+    await restarted.notify(request.requestId);
+    assert.equal(f.calls.filter(c => c.args[1] === "send").length, 0);
+    assert.equal(f.calls.filter(c => c.args[1] === "task-list").length, 1);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
 for (const outcome of ["succeeded", "failed"]) for (const mode of ["expired", "foreign", "malformed", "less_complete", "unavailable", "transport_error"]) {
   test(`durable ${outcome} output/report survive ${mode} native refresh and restart`, async t => {
     let lost = false;

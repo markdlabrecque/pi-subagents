@@ -395,36 +395,49 @@ export class OrcaAdapter {
       }
       if (!record.identity.dispatchId) { await this.save(record, "status.json"); return record; }
       const captures: { kind: "output" | "report"; evidence: Evidence; grade: number }[] = [];
+      delete record.observations.error; delete record.diagnostic;
+      const sourceFailure = (source: "status" | "output" | "report", error: unknown) => {
+        const failure = boundEvidence({ available: false, source, error: String(error) }, 4096, true);
+        record.diagnostic = `${source}: ${diagnostic(error)}`;
+        record.evidence!.error = failure; record.observations!.error = failure;
+        if (source === "status") record.state.liveness = "unknown";
+        else {
+          record.observations![source] = failure; record.evidence![source] ??= failure;
+          if (source === "output") record.state.resultAvailability = "unavailable";
+        }
+      };
+      let validatedStatus = false;
       try {
-        delete record.observations.error;
         const reply = await this.cli(["orchestration", "worker-show", "--dispatch", record.identity.dispatchId]);
         record.evidence.status = boundEvidence(reply, 24 * 1024, !reply.ok);
         record.observations.status = record.evidence.status;
         if (!reply.ok) throw new Error(JSON.stringify(reply.error ?? reply));
-        absorb(record, reply);
-        const output = await this.cli(["orchestration", "worker-read", "--dispatch", record.identity.dispatchId, "--source", "auto", "--limit", "40"]);
-        const usable = this.usableOutput(record, output);
-        const captured = boundEvidence(output, 24 * 1024, !usable || !terminalOutcome(record.state) || !Array.isArray(output.result?.transcript?.messages) || Boolean(output.result?.transcript?.limited || output.result?.cursor || output.result?.warnings?.length));
-        record.observations.output = captured;
-        record.evidence.output ??= captured;
-        if (usable) captures.push({ kind: "output", evidence: captured, grade: terminalOutcome(record.state) ? (captured.incomplete ? 1 : 2) : 0 });
-        record.state.resultAvailability = usable ? "available" : "unavailable";
-        // Native Task results are the accepted reports, not an idle screen or transcript ending.
+        absorb(record, reply); validatedStatus = true;
+      } catch (error) { sourceFailure("status", error); }
+      if (validatedStatus) {
+        try {
+          const output = await this.cli(["orchestration", "worker-read", "--dispatch", record.identity.dispatchId, "--source", "auto", "--limit", "40"]);
+          const usable = this.usableOutput(record, output);
+          const captured = boundEvidence(output, 24 * 1024, !usable || !terminalOutcome(record.state) || !Array.isArray(output.result?.transcript?.messages) || Boolean(output.result?.transcript?.limited || output.result?.cursor || output.result?.warnings?.length));
+          record.observations.output = captured;
+          record.evidence.output ??= captured;
+          if (usable) captures.push({ kind: "output", evidence: captured, grade: terminalOutcome(record.state) ? (captured.incomplete ? 1 : 2) : 0 });
+          record.state.resultAvailability = usable ? "available" : "unavailable";
+        } catch (error) { sourceFailure("output", error); }
+        // Accepted Task results are independent of transcript transport. Only
+        // validated native status supplies the outcome used for exact matching.
         if (record.identity.runId && terminalOutcome(record.state)) {
-          const tasks = await this.cli(["orchestration", "task-list", "--run", record.identity.runId]);
-          const rows = tasks.result?.tasks;
-          const task = Array.isArray(rows) ? rows.find((t: any) => t.id === record.identity.taskId) : undefined;
-          const exactReport = tasks.ok && this.exactReport(record, task);
-          const report = boundEvidence(task ?? { available: false, diagnostic: "Exact Task result unavailable", receipt: tasks }, 16 * 1024, !exactReport);
-          record.observations.report = report;
-          record.evidence.report ??= report;
-          if (exactReport) captures.push({ kind: "report", evidence: report, grade: report.incomplete ? 0 : 1 });
+          try {
+            const tasks = await this.cli(["orchestration", "task-list", "--run", record.identity.runId]);
+            const rows = tasks.result?.tasks;
+            const task = Array.isArray(rows) ? rows.find((t: any) => t.id === record.identity.taskId) : undefined;
+            const exactReport = tasks.ok && this.exactReport(record, task);
+            const report = boundEvidence(task ?? { available: false, diagnostic: "Exact Task result unavailable", receipt: tasks }, 16 * 1024, !exactReport);
+            record.observations.report = report;
+            record.evidence.report ??= report;
+            if (exactReport) captures.push({ kind: "report", evidence: report, grade: report.incomplete ? 0 : 1 });
+          } catch (error) { sourceFailure("report", error); }
         }
-        delete record.diagnostic;
-      } catch (error) {
-        record.state.liveness = "unknown"; record.diagnostic = diagnostic(error);
-        record.evidence.error = boundEvidence({ error: String(error) }, 4096, true);
-        record.observations.error = record.evidence.error;
       }
       // Persistence failures are not native-read errors: propagate them to block
       // automatic handoff, retaining earlier captures and exact start identities.

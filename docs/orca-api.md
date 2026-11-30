@@ -118,7 +118,14 @@ completion or extracted PTY screen.
   accepted completion evidence for the current attempt.
 - `observations`: latest bounded native status/output/report/error observations.
   Errors, unavailable or foreign-attempt data are incomplete and do not overwrite
-  the retained valid `evidence.output`/`evidence.report` captures.
+  the retained valid `evidence.output`/`evidence.report` captures. After validated
+  native status, output and accepted Task-report reads are independent: an output
+  transport error is an incomplete `source: "output"` diagnostic and cannot suppress
+  the first accepted report lookup (or erase known native liveness). Report-source
+  errors likewise do not discard valid output. Status failure/foreign identity
+  still blocks both downstream reads and leaves liveness unknown. Capture/snapshot
+  persistence is outside all native-source error catches and still throws to block
+  automatic handoff; report availability does not turn a persistence fault into success.
 - `operations`: saved exact stop/release receipts and explicitly returned mutation
   request IDs, independent of assignment outcome. Identity-only recovery fragments
   supply durable IDs to live records as well as tombstones when operation snapshot
