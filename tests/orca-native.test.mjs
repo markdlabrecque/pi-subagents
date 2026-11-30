@@ -133,14 +133,15 @@ function statusWithClaim(identity, claim, value) {
   return reply;
 }
 
-for (const [claim, value] of [
+const tupleConflicts = [
   ["dispatch.id", "ctx_foreign"], ["worker.dispatchId", "ctx_foreign"],
   ["projection.dispatchId", "ctx_foreign"], ["projection.id", "ctx_foreign"], ["dispatchId", "ctx_foreign"],
   ["dispatch.taskId", "task_foreign"], ["dispatch.task_id", "task_foreign"], ["projection.taskId", "task_foreign"],
   ["taskId", "task_foreign"], ["task.id", "task_foreign"],
   ["dispatch.runId", "run_foreign"], ["projection.runId", "run_foreign"], ["runId", "run_foreign"], ["run.id", "run_foreign"],
   ["worker.agentTerminalHandle", "structworker_foreign"], ["dispatch.assigneeHandle", "structworker_foreign"], ["terminal", "structworker_foreign"],
-]) test(`fresh native attribution rejects conflicting ${claim} even with an intact launch tuple`, () => {
+];
+for (const [claim, value] of tupleConflicts) test(`fresh native attribution rejects conflicting ${claim} even with an intact launch tuple`, () => {
   const record = nativeReportRecord();
   record.evidence.status = boundEvidence(statusWithClaim(record.identity, claim, value));
   const before = structuredClone(record);
@@ -204,6 +205,59 @@ test(`foreign ${claim} cannot authorize stage 2 using a genuine retained report/
 
 const workspaceClaims = ["worker.worktreeId", "projection.workspace.id", "worktree.id", "workspace"];
 const workspaceIdentity = { dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", sessionHandle: "structworker_stage1", workspaceId: "repo::/ticket" };
+
+for (const [claim, value] of [
+  ...tupleConflicts,
+  ...workspaceClaims.map(claim => [claim, "repo::/other-ticket"]),
+  ["projection.host.id", "foreign-host"],
+]) {
+  test(`start mutation recovery rejects contradictory ${claim} before downstream lookup`, async t => {
+    const raw = receipt();
+    const keys = claim.split("."); let parent = raw.result;
+    for (const key of keys.slice(0, -1)) parent = parent[key] ??= {};
+    parent[keys.at(-1)] = value;
+    const f = await fixture(t, args => args[1] === "worker-start" ? raw : undefined);
+    const parameters = { ...request, worktree: "id:repo::/ticket", repo: undefined, baseBranch: undefined };
+    const rejected = await f.adapter.start(parameters);
+    assert.equal(rejected.submission, "unknown");
+    assert.deepEqual(rejected.evidence.start.value, raw);
+    assert.equal(rejected.identity.nativeRequestId, undefined);
+    assert.equal(rejected.identity.dispatchId, undefined);
+    const restarted = new OrcaAdapter(f.root, f.cli);
+    const reconciled = await restarted.reconcile(request.requestId);
+    assert.equal(reconciled.identity.nativeRequestId, undefined);
+    await restarted.start(parameters);
+    assert.equal(f.calls.filter(c => c.args[1] === "request-show").length, 0);
+    assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+    assert.equal(f.calls.filter(c => ["worker-show", "worker-read", "task-list"].includes(c.args[1])).length, 0);
+  });
+
+  for (const action of ["stop", "release"]) test(`${action} mutation recovery rejects foreign ${claim} without losing raw evidence`, async t => {
+    const raw = nativeControlReceipt(action, { state: "retained" });
+    const keys = claim.split("."); let parent = raw.result;
+    for (const key of keys.slice(0, -1)) parent = parent[key] ??= {};
+    parent[keys.at(-1)] = value;
+    const f = await fixture(t, args => args[1] === `worker-${action}` ? raw : undefined);
+    const before = await f.adapter.start(request);
+    const saved = await f.adapter.control(request.requestId, action);
+    assert.equal(saved.operations[action].state, "unknown");
+    assert.equal(saved.operations[action].nativeRequestId, undefined);
+    assert.deepEqual(saved.operations[action].receipt.value, raw);
+    assert.deepEqual(saved.identity, before.identity);
+    assert.deepEqual(saved.state, before.state);
+    const restarted = new OrcaAdapter(f.root, f.cli);
+    assert.equal((await restarted.get(request.requestId)).operations[action].nativeRequestId, undefined);
+    await restarted.control(request.requestId, action);
+    const calls = f.calls.filter(c => c.args[1] === `worker-${action}`);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].args.at(-1), before.identity.dispatchId);
+    const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"));
+    for (const name of await readdir(dir)) if (name.startsWith("recovery-")) {
+      const recovery = JSON.parse(await readFile(path.join(dir, name), "utf8"));
+      assert.equal(recovery.operations[action], undefined);
+    }
+  });
+}
 
 for (const source of ["start", "status"]) for (const known of [false, true]) for (const claim of workspaceClaims)
 test(`workspace consistency rejects fresh ${source} attribution: ${claim}, saved address ${known}`, () => {

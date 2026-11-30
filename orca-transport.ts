@@ -393,10 +393,10 @@ export class OrcaAdapter {
         const reply = await this.cli(args, start.task);
         // Only explicit native mutation IDs are actionable. An envelope ID is
         // retained separately and never silently used with --retry-request.
-        record.identity.launchReceiptId = string(reply?.id);
-        record.identity.nativeRequestId = string(reply?.result?.requestId);
         record.evidence!.start = boundEvidence(reply);
         absorb(record, reply);
+        record.identity.launchReceiptId = string(reply?.id);
+        record.identity.nativeRequestId = string(reply?.result?.requestId);
         if (!record.identity.dispatchId) record.submission = "unknown";
         if (reply.ok === false) record.diagnostic = "Orca refused or could not confirm the start; inspect the native receipt";
         await this.save(record, "start.json"); // Preserve launch identities before further read-only resolution.
@@ -549,7 +549,10 @@ export class OrcaAdapter {
       try {
         const receipt = await this.cli(["orchestration", `worker-${action}`, "--dispatch", record.identity.dispatchId]);
         record.operations[action] = { state: "recorded", receipt: boundEvidence(receipt) };
-        try { record.operations[action].nativeRequestId = controlMutationId(receipt.result); }
+        try {
+          checkReceiptIdentity(record.identity, receipt.result ?? {});
+          record.operations[action].nativeRequestId = controlMutationId(receipt.result);
+        }
         catch (error) {
           record.operations[action].state = "unknown";
           record.operations[action].diagnostic = diagnostic(error);

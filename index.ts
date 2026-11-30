@@ -12,7 +12,7 @@ import { renderAgentGrid, type AgentCard } from "./widget-layout.ts";
 import { createAgentActivity } from "./activity.ts";
 import { HerdrDispatch, type WorkerInvocation, type WorkerOutput } from "./herdr-transport.ts";
 import { loadExecutionModel, TRANSPORTS } from "./execution-model.ts";
-import { OrcaAdapter, orcaCLI, orcaStateRoot, type OrcaRequest } from "./orca-transport.ts";
+import { OrcaAdapter, orcaCLI, orcaStateRoot, terminalOutcome, type OrcaRequest } from "./orca-transport.ts";
 import { orcaWorkerStopped, type OrcaRecovery } from "./legacy-orca-recovery.ts";
 import { workerStop } from "./worker-stop.mjs";
 import { READ_ONLY_TOOLS } from "./child-guard.ts";
@@ -325,6 +325,8 @@ export default function (pi: ExtensionAPI) {
     const adapter = native(ctx);
     for (const saved of await adapter.list()) {
       if (!saved.requestId || saved.deleted || saved.requestId.startsWith("unresolved-reservation:")) continue;
+      if (terminalOutcome(saved.state) && saved.state.release === "released" && saved.notification === "sent" &&
+          [saved.evidence?.output, saved.evidence?.report].some(evidence => evidence?.incomplete === false && evidence.truncated === false)) continue;
       try { await adapter.reconcile(saved.requestId); await adapter.notify(saved.requestId); }
       catch (error) { warn(ctx, `Orca reconciliation unresolved (${saved.requestId}): ${String(error)}`); }
     }

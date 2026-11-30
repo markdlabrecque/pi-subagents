@@ -1686,6 +1686,46 @@ for (const action of ["cancel", "closeAgent", "closeWorkflow"]) {
   });
 }
 
+for (const state of ["settled-report", "settled-output", "pending-result", "pending-notification", "retained", "active"]) {
+  test(`automatic native refresh preserves ${state} behavior and explicit historical retrieval`, async t => {
+    const f = await nativeToolFixture(t);
+    const priorState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = path.join(f.cwd, "state");
+    t.after(() => { if (priorState === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = priorState; });
+    const reply = JSON.parse(process.env.ORCA_TEST_REPLY);
+    reply.result.projection.outcome = state === "active" ? "in_progress" : "succeeded";
+    reply.result.projection.resource = { state: "released", releaseState: state === "retained" ? "retained" : "released" };
+    reply.result.projection.liveness.verdict = "exited";
+    reply.result.transcript.limited = state !== "settled-output";
+    if (state !== "pending-result" && state !== "settled-output") reply.result.tasks = [{ id: "task_tool", result: JSON.stringify({
+      provenance: "worker_report", dispatchId: "ctx_tool", outcome: "succeeded", body: "Synthetic final result",
+    }) }];
+    process.env.ORCA_TEST_REPLY = JSON.stringify(reply);
+    await f.execute(f.params);
+    if (state === "pending-notification") {
+      const { OrcaAdapter } = await jiti.import(path.join(root, "orca-transport.ts"));
+      await new OrcaAdapter(path.join(process.env.XDG_STATE_HOME, "pi-subagents", "orca"), async () => reply).reconcile(f.params.requestId);
+    } else await f.execute({ transport: "orca", cwd: undefined, action: "result", requestId: f.params.requestId });
+    const settled = state.startsWith("settled-");
+    const beforeTurn = (await f.nativeCalls()).length;
+    await f.hooks.get("before_agent_start")({}, { cwd: f.cwd, hasUI: false });
+    const afterTurn = (await f.nativeCalls()).length;
+    assert.equal(afterTurn > beforeTurn, !settled, "only unresolved or pending records need automatic native reads");
+    await f.configure(JSON.stringify({ executionModel: "orca" }));
+    const reloaded = loadWithFakePi({ profiles: false });
+    await reloaded.handlers.get("session_start")({}, { cwd: f.cwd, hasUI: false });
+    const afterRestart = (await f.nativeCalls()).length;
+    assert.equal(afterRestart > afterTurn, !settled && state !== "pending-notification", "delivering the pending notification settles the record before restart");
+    const result = await f.execute({ transport: "orca", cwd: undefined, action: "result", requestId: f.params.requestId });
+    assert.equal(result.details.requests[0].requestId, f.params.requestId);
+    assert.ok((await f.nativeCalls()).length > afterRestart, "explicit retrieval still refreshes settled history");
+    const calls = await f.nativeCalls();
+    assert.equal(calls.filter(c => c.args[1] === "worker-start").length, 1);
+    assert.equal(calls.filter(c => c.args[1] === "send").length, state === "active" ? 0 : 1);
+    assert.ok(!calls.some(c => ["worker-stop", "worker-release", "rm"].includes(c.args[1])));
+  });
+}
+
 test("configured Orca restart reconciles native state without launching or progressing a stage", async t => {
   const f = await nativeToolFixture(t);
   await f.execute(f.params);
