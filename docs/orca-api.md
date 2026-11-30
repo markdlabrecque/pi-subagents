@@ -42,6 +42,7 @@ been observed; other orchestration calls request full JSON projections/receipts.
 | `orca.worktree` | Required: `new-child`, `new-top-level`, or exact `identity:`, `id:`, `folder:` selector. `current`, names, branches and paths are rejected. |
 | `orca.repo` | Required exact repo selector when allocating a new ticket checkout. |
 | `orca.name`, `orca.baseBranch` | Optional new-checkout allocation options. Rejected with an existing selector. |
+| `orca.setup` | Optional `"skip"` for a new allocation: forwards native `--setup skip` to suppress repo-defined setup hooks. Omit for normal native setup semantics (hooks may run). Rejected on reuse; other policy values are not exposed by this adapter. |
 | `orca.runId` | Optional explicit native Run ID; otherwise native coordinator binding applies. |
 | `model`, `thinking` | Optional native Pi model/thinking. Thinking requires an explicit provider/model. Omitted values use native defaults, not parent inheritance. |
 | `workflowId`, `agentId` | Optional extension grouping for list/close; not profile names, native identities, or automatic stages. Workflow lifecycle requires both. |

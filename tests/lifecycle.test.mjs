@@ -1606,6 +1606,7 @@ function cryptoId() { return `${process.pid}-${Math.random().toString(36).slice(
 
 test("selected Orca tool routes directly to native adapter with generic session settings and returns tracked results", async t => {
   const f = await nativeToolFixture(t);
+  f.params.orca.setup = "skip";
   const result = await f.execute(f.params);
   assert.equal(result.details.mode, "orca");
   const [record] = result.details.requests;
@@ -1616,6 +1617,7 @@ test("selected Orca tool routes directly to native adapter with generic session 
   const [start] = calls;
   assert.equal(start.input, f.params.task);
   assert.ok(start.args.includes("--agent") && start.args.includes("pi"));
+  assert.equal(start.args[start.args.indexOf("--setup") + 1], "skip");
   for (const flag of ["--terminal", "--extension", "--exclude-tools", "--tools", "--no-extensions", "--no-mcp", "--session-dir", "--focus"])
     assert.ok(!start.args.includes(flag), flag);
   assert.deepEqual(await f.calls(), [], "never spawns the local Pi fixture");

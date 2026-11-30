@@ -157,6 +157,7 @@ const paramsSchema = (profiles: boolean) => Type.Object({
     repo: Type.Optional(Type.String({ description: "Exact Orca repo selector for new ticket allocation" })),
     name: Type.Optional(Type.String()),
     baseBranch: Type.Optional(Type.String()),
+    setup: Type.Optional(Type.Literal("skip", { description: "New allocations only: skip repository setup hooks. Omitted preserves normal native setup behavior." })),
     runId: Type.Optional(Type.String()),
   })),
 
@@ -374,7 +375,7 @@ export default function (pi: ExtensionAPI) {
     const origin = process.env.ORCA_TERMINAL_HANDLE?.trim() || (process.env.ORCA_AGENT_SESSION_ID?.trim() ? `orca_session_id:${process.env.ORCA_AGENT_SESSION_ID.trim()}` : undefined);
     const record = await adapter.start({ requestId: params.requestId, task: params.task, origin,
       model: params.model, thinking: params.thinking, workflowId: params.workflowId, agentId: params.agentId,
-      worktree: params.orca.worktree, repo: params.orca.repo, name: params.orca.name, baseBranch: params.orca.baseBranch, runId: params.orca.runId });
+      worktree: params.orca.worktree, repo: params.orca.repo, name: params.orca.name, baseBranch: params.orca.baseBranch, runId: params.orca.runId, setup: params.orca.setup });
     // Never signal a native worker. If the tool is aborted during a tracked
     // submission, relay guarded stop once its exact receipt has been persisted.
     return nativeResult([signal?.aborted ? await adapter.cancel(params.requestId) : record]);

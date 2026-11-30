@@ -12,6 +12,10 @@ checkout still needs separate scoped authorization from the owner/coordinator.
   this dispatched implementation worker. Do not forge `--from` to evade authority.
 - Exactly one disposable Orca-created child ticket checkout in an explicitly named
   repo/base; exactly two sequential owned **Pi** sessions in that same exact checkout.
+  The single new allocation explicitly forwards native `--setup skip`; repo setup
+  hooks must not run beside/before the worker under this no-install/config scope.
+  Ordinary adapter allocations still use native defaults unless `orca.setup: "skip"`
+  is explicitly requested. Setup is a creation option and is never sent on reuse.
 - Native model `openai/gpt-6.1-sol`, effort high; ordinary native sign-in must already
   work. Do not read credentials/1Password, copy auth, switch models/agents, install
   this extension or edit live configuration to make the smoke work.
@@ -45,7 +49,9 @@ node scripts/orca-native-smoke.mjs start --authorize-live --key "$KEY" --repo "$
 ```
 
 Record the exact returned request/Task/Dispatch/Run/workspace/session identities.
-The first request uses `new-child`. No terminal is created or adopted by the adapter.
+The first request uses `new-child` with explicit `setup: "skip"`. Record the returned
+native setup/effects receipt; any unexpected setup effects are a blocker, not an
+invitation to retry or undo them. No terminal is created or adopted by the adapter.
 End the coordinator turn so native worker_done can arrive. Do not poll in a loop.
 On that native wake, inspect:
 

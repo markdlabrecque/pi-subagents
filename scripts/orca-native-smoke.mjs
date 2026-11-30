@@ -5,6 +5,7 @@ import { mkdir, open, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { OrcaAdapter, orcaCLI, terminalOutcome } from "../orca-transport.ts";
+import { smokeFirstRequest } from "./orca-native-smoke-steps.mjs";
 
 const [step, ...raw] = process.argv.slice(2);
 if (!step || step === "--help") {
@@ -44,7 +45,7 @@ if (step === "start") {
   const manifest = { version: 1, key, runId: current.result.run.id, origin, repo, base, model: "openai/gpt-6.1-sol", thinking: "high", createdAt: new Date().toISOString() };
   const handle = await open(path.join(root, "manifest.json"), "wx", 0o600);
   try { await handle.writeFile(JSON.stringify(manifest, null, 2)); await handle.sync(); } finally { await handle.close(); }
-  print(await adapter.start({ requestId: id(1), task: prompt(1), origin, runId: manifest.runId, workflowId: key, agentId: "stage1", worktree: "new-child", repo, name: `native-smoke-${key}`, baseBranch: base, model: manifest.model, thinking: manifest.thinking }));
+  print(await adapter.start(smokeFirstRequest(manifest, prompt(1))));
 } else {
   const manifest = JSON.parse(await readFile(path.join(root, "manifest.json"), "utf8"));
   if (manifest.runId !== current.result.run.id || manifest.origin !== origin) throw Error("Use the same authorized originating coordinator and Run; no retargeting");

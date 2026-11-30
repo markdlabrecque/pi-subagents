@@ -77,7 +77,7 @@ export interface OrcaRequest {
 export interface NativeStart {
   requestId: string; task: string; model?: string; thinking?: string; origin?: string;
   workflowId?: string; agentId?: string;
-  worktree: string; repo?: string; name?: string; baseBranch?: string; runId?: string;
+  worktree: string; repo?: string; name?: string; baseBranch?: string; runId?: string; setup?: "skip";
 }
 export const terminalOutcome = (state: NativeState) => ["succeeded", "failed", "cancelled", "abandoned", "interrupted"].includes(state.assignment);
 
@@ -252,7 +252,8 @@ export class OrcaAdapter {
       throw new Error("Orca requires a new worktree request or exact identity:/id:/folder: selector; current, names and branches are not exact identities");
     const allocation = start.worktree.startsWith("new-");
     if (allocation && !/^id:.+/.test(start.repo ?? "")) throw new Error("New ticket allocation requires an explicit Orca repo id: selector");
-    if (!allocation && (start.repo || start.name || start.baseBranch)) throw new Error("Creation options cannot accompany an existing exact workspace");
+    if (start.setup !== undefined && start.setup !== "skip") throw new Error("Native Orca setup supports only explicit skip or omitted native defaults");
+    if (!allocation && (start.repo || start.name || start.baseBranch || start.setup !== undefined)) throw new Error("Creation options cannot accompany an existing exact workspace");
     if (start.thinking && !start.model) throw new Error("Native Orca thinking requires an explicit provider/model");
     // Origin is captured routing metadata, not a caller-supplied execution parameter.
     const fingerprint = hash(canonical({ ...start, origin: undefined }));
@@ -273,7 +274,7 @@ export class OrcaAdapter {
     await this.locked(start.requestId, async () => {
       const args = ["orchestration", "worker-start", "--agent", "pi", "--spec-file", "-", "--from", start.origin!, "--worktree", start.worktree];
       for (const [flag, value] of [["--repo", start.repo], ["--name", start.name], ["--base-branch", start.baseBranch],
-        ["--model", start.model], ["--effort", start.thinking], ["--run", start.runId]]) if (value) args.push(flag!, value);
+        ["--model", start.model], ["--effort", start.thinking], ["--run", start.runId], ["--setup", start.setup]]) if (value) args.push(flag!, value);
       try {
         if (!allocation) {
           const workspace = await this.cli(["worktree", "show", "--worktree", start.worktree]);

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OrcaAdapter, boundEvidence, mapNativeState, orcaCLI, orcaExecutable, orcaStateRoot } from "../orca-transport.ts";
+import { smokeFirstRequest } from "../scripts/orca-native-smoke-steps.mjs";
 
 const request = { requestId: "ticket-stage-1", task: "Implement the ticket", origin: "orca_session_id:original", model: "openai/test", thinking: "high", worktree: "new-child", repo: "id:repo", baseBranch: "develop", workflowId: "ticket", agentId: "implementation" };
 const workspace = { ok: true, result: { worktree: { id: "repo::/ticket", hostId: "local", identity: { key: "exact-ticket-instance" } } } };
@@ -239,6 +240,25 @@ test("placement rejects ambiguous selectors, new-worktree creation flags on reus
   await assert.rejects(f.adapter.start({ ...request, repo: undefined }), /explicit Orca repo/);
   await assert.rejects(f.adapter.start({ ...request, worktree: "identity:ticket" }), /Creation options/);
   await assert.rejects(f.adapter.start({ ...request, model: undefined }), /thinking requires/);
+  assert.equal(f.calls.length, 0);
+});
+
+test("smoke allocation explicitly skips native setup without changing default adapter launches", async t => {
+  const f = await fixture(t);
+  const first = smokeFirstRequest({ key: "scoped-smoke", origin: request.origin, runId: "run_ticket", repo: request.repo, base: "develop", model: request.model, thinking: request.thinking }, "scoped read-only assignment");
+  assert.equal(first.worktree, "new-child"); assert.equal(first.setup, "skip");
+  await f.adapter.start(first);
+  const [start] = f.calls;
+  assert.equal(start.args[start.args.indexOf("--setup") + 1], "skip");
+  await f.adapter.start(first);
+  await assert.rejects(f.adapter.start({ ...first, setup: undefined }), /different parameters/);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("setup is an explicit allocation-only skip policy, never a reuse creation flag", async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.adapter.start({ ...request, repo: undefined, baseBranch: undefined, worktree: "identity:ticket", setup: "skip" }), /Creation options/);
+  await assert.rejects(f.adapter.start({ ...request, setup: "run" }), /only explicit skip/);
   assert.equal(f.calls.length, 0);
 });
 
