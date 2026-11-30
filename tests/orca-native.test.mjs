@@ -188,6 +188,30 @@ for (const action of ["stop", "release"]) {
   });
 }
 
+for (const category of ["stop", "release", "notification"]) for (const contents of ["", '{"state":']) {
+  test(`${category} incomplete reservation (${contents.length} bytes) preserves request identity and never repeats the effect`, async t => {
+    const f = await fixture(t, args => args[1] === "worker-start" ? receipt("succeeded") : undefined);
+    await f.adapter.start(request);
+    const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"));
+    const name = category === "notification" ? "notification.json" : `operation-${category}.json`;
+    await writeFile(path.join(dir, name), contents);
+    const restarted = new OrcaAdapter(f.root, f.cli);
+    const saved = await restarted.get(request.requestId);
+    assert.equal(saved.identity.dispatchId, "ctx_stage1");
+    assert.equal(saved.evidence.start.value.result.dispatch.id, "ctx_stage1");
+    assert.equal((await restarted.list())[0].requestId, request.requestId);
+    if (category === "notification") {
+      assert.equal(saved.notification, "unknown"); assert.equal(saved.evidence.notification.incomplete, true);
+      await restarted.notify(request.requestId);
+    } else {
+      assert.equal(saved.operations[category].state, "unknown"); assert.equal(saved.operations[category].receipt.incomplete, true);
+      await restarted.control(request.requestId, category);
+    }
+    assert.equal(f.calls.filter(c => c.args[1] === (category === "notification" ? "send" : `worker-${category}`)).length, 0);
+    assert.equal((await restarted.reconcile(request.requestId)).identity.dispatchId, "ctx_stage1");
+  });
+}
+
 for (const outcome of ["succeeded", "failed", "cancelled", "interrupted", "abandoned"]) {
   test(`bounded durable output and exact Task evidence survive restart for ${outcome}`, async t => {
     const f = await fixture(t, args => {

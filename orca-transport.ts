@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
+import { link, mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 
@@ -127,13 +127,24 @@ export class OrcaAdapter {
     try { return JSON.parse(await readFile(join(this.directory(id), name), "utf8")); }
     catch (error: any) { if (error.code === "ENOENT") return undefined; throw error; }
   }
+  private async reservation(id: string, name: string): Promise<any> {
+    try {
+      const value = await this.json(id, name);
+      if (value === undefined || (value && typeof value.state === "string")) return value;
+    } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+    // An existing incomplete reservation is an unknown attempt, never admission
+    // to repeat a side effect. Keep the otherwise valid request readable.
+    return { state: "unknown", receipt: boundEvidence({ diagnostic: `Incomplete ${name}; side effect remains reserved` }, 4096, true) };
+  }
   private async write(id: string, name: string, value: unknown, exclusive = false) {
     const dir = this.directory(id), target = join(dir, name);
     if (name !== "deleted.json" && await this.json(id, "deleted.json")) throw new Error("Evidence deleted; durable handoff blocked");
-    const temp = exclusive ? target : `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.next`;
-    const file = await open(temp, exclusive ? "wx" : "w", 0o600);
+    const temp = `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.next`;
+    const file = await open(temp, "wx", 0o600);
     try { await file.writeFile(JSON.stringify(value)); await file.sync(); } finally { await file.close(); }
-    if (!exclusive) await rename(temp, target);
+    // Publish only complete JSON, with atomic no-replace admission for reservations.
+    try { if (exclusive) await link(temp, target); else await rename(temp, target); }
+    finally { if (exclusive) await unlink(temp); }
     if (name !== "deleted.json" && await this.json(id, "deleted.json")) {
       await unlink(target).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
       throw new Error("Evidence deleted concurrently; durable handoff blocked");
@@ -163,10 +174,10 @@ export class OrcaAdapter {
     const cancellation = await this.json(id, "cancellation.json");
     if (cancellation) { record.evidence ??= {}; record.evidence.cancellation = boundEvidence(cancellation, 4096, cancellation.state === "pending_identity"); }
     for (const action of ["stop", "release"]) {
-      const operation = await this.json(id, `operation-${action}.json`);
+      const operation = await this.reservation(id, `operation-${action}.json`);
       if (operation) { record.operations ??= {}; record.operations[action] = operation; }
     }
-    const notification = await this.json(id, "notification.json");
+    const notification = await this.reservation(id, "notification.json");
     if (notification) {
       record.notification = notification.state;
       if (notification.receipt) { record.evidence ??= {}; record.evidence.notification = notification.receipt; }
