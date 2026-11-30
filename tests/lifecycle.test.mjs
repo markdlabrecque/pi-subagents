@@ -1634,7 +1634,9 @@ test("abort during native submission relays guarded stop after durable exact rec
   const calls = await f.nativeCalls();
   assert.equal(calls.filter(c => c.args[1] === "worker-start").length, 1);
   assert.equal(calls.filter(c => c.args[1] === "worker-stop").length, 1);
-  assert.equal(result.details.requests[0].evidence.cancellation.value.state, "requested");
+  assert.equal(result.details.requests[0].evidence.cancellation.value.state, "stop_reserved");
+  assert.equal(result.details.requests[0].evidence.cancellation.value.dispatchId, "ctx_tool");
+  assert.equal(result.details.requests[0].operations.stop.state, "recorded");
   assert.equal(result.details.requests[0].state.assignment, "in_progress", "stop receipt is not completion proof");
 });
 

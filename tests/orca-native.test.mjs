@@ -313,6 +313,74 @@ for (const outcome of ["succeeded", "failed", "cancelled", "interrupted", "aband
   });
 }
 
+for (const outcome of ["succeeded", "failed"]) for (const mode of ["expired", "foreign", "malformed", "less_complete", "unavailable", "transport_error"]) {
+  test(`durable ${outcome} output/report survive ${mode} native refresh and restart`, async t => {
+    let lost = false;
+    const report = { provenance: "worker_report", dispatchId: "ctx_stage1", outcome, body: "original accepted report" };
+    const f = await fixture(t, args => {
+      if (args[1] === "worker-show") return receipt(outcome);
+      if (args[1] === "worker-read") {
+        if (lost && mode === "transport_error") throw Error("source expired");
+        if (lost && ["expired", "malformed"].includes(mode)) return { ok: false, error: { code: "source_unavailable" } };
+        return { ok: true, result: { dispatchId: lost && mode === "foreign" ? "ctx_prior" : "ctx_stage1", available: !(lost && mode === "unavailable"), transcript: { messages: [{ text: lost ? "later output" : "original bounded output" }], limited: lost && mode === "less_complete" } } };
+      }
+      if (args[1] === "task-list") return { ok: true, result: { tasks: lost && mode === "expired" ? [] : [{ id: "task_stage1", result: lost && mode === "malformed" ? "{bad" : JSON.stringify({ ...report,
+        ...(lost && mode === "foreign" ? { dispatchId: "ctx_prior" } : {}),
+        ...(lost && mode === "unavailable" ? { outcome: "interrupted" } : {}),
+        ...(lost && mode === "less_complete" ? { body: "x".repeat(100_000) } : {}),
+      }) }] } };
+    });
+    await f.adapter.start(request);
+    const original = await f.adapter.reconcile(request.requestId); lost = true;
+    const refreshed = await new OrcaAdapter(f.root, f.cli).reconcile(request.requestId);
+    assert.deepEqual(refreshed.evidence.output, original.evidence.output);
+    assert.deepEqual(refreshed.evidence.report, original.evidence.report);
+    assert.equal(refreshed.state.resultAvailability, "available", "durable capture availability is separate from latest source loss");
+    if (mode === "transport_error") assert.equal(refreshed.observations.error.incomplete, true);
+    else { assert.equal(refreshed.observations.output.incomplete, true); assert.equal(refreshed.observations.report.incomplete, true); }
+    const restarted = await new OrcaAdapter(f.root, f.cli).reconcile(request.requestId);
+    assert.deepEqual(restarted.evidence.output, original.evidence.output);
+    assert.deepEqual(restarted.evidence.report, original.evidence.report);
+    assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+  });
+}
+
+test("a stale cross-instance status writer cannot erase an independently captured result", async t => {
+  const entered = deferred(), resume = deferred();
+  const f = await fixture(t, args => args[1] === "worker-show" ? receipt("succeeded") : undefined);
+  await f.adapter.start(request);
+  const stale = new OrcaAdapter(f.root, async args => {
+    if (args[1] === "worker-show") { entered.resolve(); await resume.promise; return receipt("succeeded"); }
+    if (args[1] === "worker-read") return { ok: false, error: { code: "expired" } };
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [] } };
+  });
+  const pending = stale.reconcile(request.requestId); await entered.promise;
+  const captured = await f.adapter.reconcile(request.requestId);
+  resume.resolve(); const refreshed = await pending;
+  assert.deepEqual(refreshed.evidence.output, captured.evidence.output);
+  assert.deepEqual(refreshed.evidence.report, captured.evidence.report);
+  const restarted = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+  assert.deepEqual(restarted.evidence.output, captured.evidence.output);
+  assert.deepEqual(restarted.evidence.report, captured.evidence.report);
+});
+
+test("existing pre-capture valid snapshots survive the first unavailable refresh", async t => {
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") return receipt("succeeded");
+    if (args[1] === "worker-read") return { ok: false, error: { code: "expired" } };
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [] } };
+  });
+  const legacy = await f.adapter.start(request); legacy.state.assignment = "succeeded";
+  legacy.evidence.output = boundEvidence({ ok: true, result: { dispatchId: "ctx_stage1", transcript: { messages: [{ text: "legacy output" }], limited: false } } });
+  legacy.evidence.report = boundEvidence({ id: "task_stage1", result: JSON.stringify({ provenance: "worker_report", dispatchId: "ctx_stage1", outcome: "succeeded", body: "legacy accepted report" }) });
+  const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"));
+  await writeFile(path.join(dir, "status.json"), JSON.stringify(legacy));
+  const saved = await new OrcaAdapter(f.root, f.cli).reconcile(request.requestId);
+  assert.deepEqual(saved.evidence.output, legacy.evidence.output);
+  assert.deepEqual(saved.evidence.report, legacy.evidence.report);
+  assert.equal(saved.observations.output.incomplete, true);
+});
+
 test("missing or prior-attempt native Task report is marked incomplete, never accepted for the current Dispatch", async t => {
   const f = await fixture(t, args => {
     if (args[1] === "worker-show") return receipt("succeeded");

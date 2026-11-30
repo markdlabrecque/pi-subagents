@@ -107,13 +107,17 @@ completion or extracted PTY screen.
 - `state.assignment`, `state.liveness`, `state.custody`, `state.release`: distinct
   native projection fields. Ready/idle screens, CLI exit zero and accepted reports
   are not interchangeable with process exit/release. Unknown fields remain unknown.
-- `state.resultAvailability`: available/pending/unavailable bounded output, not an
-  independent claim that the assignment was accepted as successful.
+- `state.resultAvailability`: availability of durable bounded captures, not an
+  independent claim that the assignment was accepted as successful. Previously
+  captured results remain available even when the current native source expires.
 - `evidence`: available bounded start/status/workspace/output/report/request/error
   receipts, with explicit `truncated` and `incomplete` markers. Accepted native Task
   reports are retained separately from partial transcript output. Missing, malformed,
   prior-Dispatch or outcome-mismatched Task reports are explicitly incomplete, not
   accepted completion evidence for the current attempt.
+- `observations`: latest bounded native status/output/report/error observations.
+  Errors, unavailable or foreign-attempt data are incomplete and do not overwrite
+  the retained valid `evidence.output`/`evidence.report` captures.
 - `operations`: saved exact stop/release receipts, independent of assignment outcome.
 - `notification`: pending, sent, or unknown for the adapter evidence-ready message.
   Native worker_done delivery is managed by Orca; this field does not claim delivery
@@ -149,7 +153,12 @@ transcript/receipt retention is promised.
 
 Evidence per field is byte-bounded (normally 24 KiB; reports 16 KiB; workspace 8 KiB;
 error/notification diagnostics 4 KiB), with a fixed set of snapshots and lifecycle
-operations. Worker output reads at most 40 native rows/messages, may start at the
+operations. Separate immutable capture slots retain the first valid output at each
+quality tier (in-progress partial, terminal partial, terminal complete), and the
+first exact accepted report at each clipping tier. Reads prefer the best surviving
+tier; weaker/error/foreign refreshes and stale status writers cannot erase it.
+Existing valid pre-capture snapshots are retained before refresh. This is a fixed
+bounded set, not an accumulating transcript history. Worker output reads at most 40 native rows/messages, may start at the
 beginning of the source, and is not a full transcript or guaranteed final-answer tail.
 Native source warnings/cursors and local clipping mark incompleteness. Full transcript
 capture is not enabled. **Bounded capture is not secret redaction.**

@@ -71,7 +71,7 @@ export interface OrcaRequest {
   submission: "submitting" | "tracked" | "unknown" | "rejected";
   identity: NativeIdentity; state: NativeState; notification: "pending" | "sent" | "unknown";
   createdAt: string; updatedAt: string; deleted?: true;
-  evidence?: Record<string, Evidence>; diagnostic?: string;
+  evidence?: Record<string, Evidence>; observations?: Record<string, Evidence>; diagnostic?: string;
   operations?: Record<string, { state: "requested" | "recorded" | "unknown"; nativeRequestId?: string; receipt?: Evidence }>;
 }
 export interface NativeStart {
@@ -196,6 +196,7 @@ export class OrcaAdapter {
         record.identity = { ...record.identity, ...next.identity };
         record.state = next.state; record.submission = next.submission;
         record.evidence = { ...record.evidence, ...next.evidence };
+        record.observations = { ...record.observations, ...next.observations };
         record.diagnostic = next.diagnostic; record.updatedAt = next.updatedAt;
       }
     }
@@ -209,6 +210,12 @@ export class OrcaAdapter {
     if (notification) {
       record.notification = notification.state;
       if (notification.receipt) { record.evidence ??= {}; record.evidence.notification = notification.receipt; }
+    }
+    // Captures are independent, immutable quality slots. A stale cross-instance
+    // status writer cannot replace them with an expired source or another attempt.
+    for (const kind of ["output", "report"]) for (let grade = 0; grade < (kind === "output" ? 3 : 2); grade++) {
+      const capture = await this.json(id, `capture-${kind}-${grade}.json`);
+      if (capture) { record.evidence ??= {}; record.evidence[kind] = capture; record.state.resultAvailability = "available"; }
     }
     // A completed deletion wins over concurrently finishing readers/writers.
     return this.recover(await this.json(id, "deleted.json") ?? record);
@@ -319,15 +326,39 @@ export class OrcaAdapter {
       ...intent, dispatchId: record.identity.dispatchId, state: "stop_reserved",
     });
   }
+  private async capture(record: OrcaRequest, kind: "output" | "report", evidence: Evidence, grade: number) {
+    try { await this.write(record.requestId, `capture-${kind}-${grade}.json`, evidence, true); }
+    catch (error: any) { if (error.code !== "EEXIST") throw error; }
+  }
+  private exactReport(record: OrcaRequest, task: any) {
+    let report: any;
+    try { report = typeof task?.result === "string" ? JSON.parse(task.result) : task?.result; } catch {}
+    return task?.id === record.identity.taskId && report?.provenance === "worker_report" &&
+      report.dispatchId === record.identity.dispatchId && report.outcome === record.state.assignment && typeof report.body === "string" && Boolean(report.body.trim());
+  }
+  private usableOutput(record: OrcaRequest, output: any) {
+    return output?.ok === true && output.result && typeof output.result === "object" && !Array.isArray(output.result) && output.result.available !== false &&
+      (!output.result.dispatchId || output.result.dispatchId === record.identity.dispatchId);
+  }
+  private async retain(record: OrcaRequest) {
+    const output = record.evidence?.output, report = record.evidence?.report;
+    const legacyClip = output?.truncated && output.text && !record.observations?.output;
+    if (output && (this.usableOutput(record, output.value) || legacyClip))
+      await this.capture(record, "output", output, legacyClip ? 0 : terminalOutcome(record.state) ? (output.incomplete ? 1 : 2) : 0);
+    if (report && this.exactReport(record, report.value)) await this.capture(record, "report", report, report.incomplete ? 0 : 1);
+  }
   async reconcile(id: string): Promise<OrcaRequest> {
     await this.honorCancellation(id);
     return this.locked(id, async () => {
       const record = await this.get(id);
       if (record.deleted) return record;
-      record.evidence ??= {};
+      record.evidence ??= {}; record.observations ??= {};
+      // Also migrate surviving valid evidence from pre-capture snapshots before
+      // making any refresh that could see native retention expiry.
+      await this.retain(record);
       if (!record.identity.dispatchId && record.identity.nativeRequestId) {
         const receipt = await this.cli(["orchestration", "request-show", "--request", record.identity.nativeRequestId]);
-        record.evidence.request = boundEvidence(receipt);
+        record.evidence.request = boundEvidence(receipt, 24 * 1024, !receipt.ok);
         // request-show is read-only; absent/pending never authorizes a new start.
         // Keep the exact request receipt available for explicit recovery; never
         // invent an absent Dispatch or rerun the original mutation.
@@ -335,30 +366,38 @@ export class OrcaAdapter {
       }
       if (!record.identity.dispatchId) { await this.save(record, "status.json"); return record; }
       try {
+        delete record.observations.error;
         const reply = await this.cli(["orchestration", "worker-show", "--dispatch", record.identity.dispatchId]);
-        record.evidence.status = boundEvidence(reply);
+        record.evidence.status = boundEvidence(reply, 24 * 1024, !reply.ok);
+        record.observations.status = record.evidence.status;
         if (!reply.ok) throw new Error(JSON.stringify(reply.error ?? reply));
         absorb(record, reply);
         const output = await this.cli(["orchestration", "worker-read", "--dispatch", record.identity.dispatchId, "--source", "auto", "--limit", "40"]);
-        record.evidence.output = boundEvidence(output, 24 * 1024, Boolean(output.result?.transcript?.limited || output.result?.cursor || output.result?.warnings?.length));
-        record.state.resultAvailability = output.ok ? "available" : "unavailable";
+        const usable = this.usableOutput(record, output);
+        const captured = boundEvidence(output, 24 * 1024, !usable || !terminalOutcome(record.state) || !Array.isArray(output.result?.transcript?.messages) || Boolean(output.result?.transcript?.limited || output.result?.cursor || output.result?.warnings?.length));
+        record.observations.output = captured;
+        record.evidence.output ??= captured;
+        if (usable) await this.capture(record, "output", captured, terminalOutcome(record.state) ? (captured.incomplete ? 1 : 2) : 0);
+        record.state.resultAvailability = usable ? "available" : "unavailable";
         // Native Task results are the accepted reports, not an idle screen or transcript ending.
         if (record.identity.runId && terminalOutcome(record.state)) {
           const tasks = await this.cli(["orchestration", "task-list", "--run", record.identity.runId]);
           const rows = tasks.result?.tasks;
           const task = Array.isArray(rows) ? rows.find((t: any) => t.id === record.identity.taskId) : undefined;
-          let reported: any;
-          try { reported = typeof task?.result === "string" ? JSON.parse(task.result) : task?.result; } catch {}
-          const exactReport = reported?.provenance === "worker_report" && reported.dispatchId === record.identity.dispatchId && reported.outcome === record.state.assignment;
-          record.evidence.report = boundEvidence(task ?? { available: false, diagnostic: "Exact Task result unavailable" }, 16 * 1024, !exactReport);
+          const exactReport = tasks.ok && this.exactReport(record, task);
+          const report = boundEvidence(task ?? { available: false, diagnostic: "Exact Task result unavailable", receipt: tasks }, 16 * 1024, !exactReport);
+          record.observations.report = report;
+          record.evidence.report ??= report;
+          if (exactReport) await this.capture(record, "report", report, report.incomplete ? 0 : 1);
         }
         delete record.diagnostic;
       } catch (error) {
         record.state.liveness = "unknown"; record.diagnostic = diagnostic(error);
         record.evidence.error = boundEvidence({ error: String(error) }, 4096, true);
+        record.observations.error = record.evidence.error;
       }
       await this.save(record, "status.json");
-      return record;
+      return this.get(id);
     });
   }
   async cancel(id: string): Promise<OrcaRequest> {
