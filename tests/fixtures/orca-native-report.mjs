@@ -7,6 +7,17 @@ export function nativeTaskRow(identity, report = {}) {
   }) };
 }
 
+// Supported full status identity claims, including native task_id / projection id.
+export function nativeStatusReceipt(identity) {
+  return { ok: true, result: {
+    dispatch: { id: identity.dispatchId, taskId: identity.taskId, task_id: identity.taskId, runId: identity.runId, assigneeHandle: identity.sessionHandle },
+    worker: { dispatchId: identity.dispatchId, agentTerminalHandle: identity.sessionHandle },
+    projection: { id: identity.dispatchId, dispatchId: identity.dispatchId, taskId: identity.taskId, runId: identity.runId,
+      outcome: "succeeded", liveness: { verdict: "live" }, resource: { state: "owned", releaseState: "not_requested" } },
+    terminal: null,
+  } };
+}
+
 export function nativeReportRecord() {
   const identity = { host: "local", dispatchId: "ctx_report", taskId: "task_report", runId: "run_report", sessionHandle: "structworker_report" };
   return { identity, state: { assignment: "succeeded" }, evidence: {

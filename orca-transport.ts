@@ -86,6 +86,26 @@ export interface NativeStart {
 export const terminalOutcome = (state: NativeState) => ["succeeded", "failed", "cancelled", "abandoned", "interrupted"].includes(state.assignment);
 
 const nonblank = (value: unknown): value is string => typeof value === "string" && Boolean(value.trim());
+type ReceiptIdentity = Pick<NativeIdentity, "dispatchId" | "taskId" | "runId" | "sessionHandle">;
+/** Validate every supported present claim before learning any identity or trusting
+ * projection state. Missing/null aliases are not claims; no full shape is required.
+ * Used for both status absorption and fresh/migrated report tuple attribution. */
+function checkReceiptIdentity(saved: NativeIdentity, r: any): void {
+  if (r.projection?.host?.id && r.projection.host.id !== saved.host) throw new Error("Foreign execution host in local Orca receipt");
+  const claims: [keyof ReceiptIdentity, any[]][] = [
+    ["dispatchId", [r.dispatch?.id, r.dispatchId, r.worker?.dispatchId, r.projection?.dispatchId, r.projection?.id]],
+    ["taskId", [r.dispatch?.taskId, r.dispatch?.task_id, r.task?.id, r.taskId, r.projection?.taskId]],
+    ["runId", [r.dispatch?.runId, r.run?.id, r.runId, r.projection?.runId]],
+    ["sessionHandle", [r.worker?.agentTerminalHandle, r.dispatch?.assigneeHandle, typeof r.terminal === "string" ? r.terminal : undefined]],
+  ];
+  for (const [key, aliases] of claims) {
+    const present = aliases.filter(value => value != null);
+    if (present.some(value => !nonblank(value))) throw new Error(`Invalid exact ${key} claim`);
+    const expected = saved[key] ?? present[0];
+    if (present.some(value => value !== expected)) throw new Error(key === "dispatchId" ?
+      "Orca returned a foreign Dispatch receipt" : `Orca returned conflicting exact ${key} identities`);
+  }
+}
 /** Bind a Task and reporter to one native Dispatch using an intact native tuple.
  * Concise worker-start and full worker-show are both supported public receipts.
  * Identity fields alone, message IDs and timestamps are not this relation. */
@@ -96,11 +116,7 @@ function nativeReportAttribution(record: OrcaRequest): ReportAttribution | undef
     if (evidence?.incomplete !== false || evidence.truncated !== false || evidence.value?.ok !== true) continue;
     const r = evidence.value.result, d = r?.dispatch;
     if (!r) continue;
-    // Do not silently select one alias over an explicit contradictory identity.
-    const claims = [[dispatchId, [d?.id, r.dispatchId, r.worker?.dispatchId, r.projection?.dispatchId, r.projection?.id]],
-      [taskId, [d?.taskId, d?.task_id, r.taskId, r.projection?.taskId]],
-      [sessionHandle, [d?.assigneeHandle, r.worker?.agentTerminalHandle, typeof r.terminal === "string" ? r.terminal : undefined]]] as const;
-    if (claims.some(([expected, values]) => values.some(value => value != null && value !== expected))) return;
+    try { checkReceiptIdentity(record.identity, r); } catch { return; }
     const tuple = (d?.id === dispatchId && d.taskId === taskId && d.assigneeHandle === sessionHandle) ||
       (r.dispatchId === dispatchId && r.taskId === taskId && r.terminal === sessionHandle);
     if (tuple) {
@@ -144,20 +160,18 @@ export function mapNativeState(result: any, previous?: NativeState): NativeState
 function absorb(record: OrcaRequest, reply: any) {
   const r = reply?.result;
   if (!r) return;
-  if (r.projection?.host?.id && r.projection.host.id !== "local") throw new Error("Foreign execution host in local Orca receipt");
+  checkReceiptIdentity(record.identity, r);
+  // Preserve existing supported learning positions; validation of an alias alone
+  // does not add a richer launch/recovery receipt shape.
   const dispatchId = string(r.dispatch?.id) ?? string(r.dispatchId) ?? string(r.worker?.dispatchId);
-  if (dispatchId && record.identity.dispatchId && dispatchId !== record.identity.dispatchId) throw new Error("Orca returned a foreign Dispatch receipt");
   const taskId = string(r.dispatch?.taskId) ?? string(r.task?.id) ?? string(r.taskId) ?? string(r.projection?.taskId);
   const runId = string(r.dispatch?.runId) ?? string(r.run?.id) ?? string(r.runId) ?? string(r.projection?.runId);
-  const workspaceId = string(r.worker?.worktreeId) ?? string(r.projection?.workspace?.id) ?? string(r.worktree?.id) ?? string(r.workspace);
   const sessionHandle = string(r.worker?.agentTerminalHandle) ?? string(r.dispatch?.assigneeHandle) ?? string(r.terminal);
-  if ([r.worker?.agentTerminalHandle, r.dispatch?.assigneeHandle, typeof r.terminal === "string" ? r.terminal : undefined]
-    .some(value => value != null && value !== sessionHandle)) throw new Error("Orca returned conflicting session identities");
-  for (const [key, value] of Object.entries({ dispatchId, taskId, runId, workspaceId, sessionHandle })) {
-    const old = record.identity[key as keyof NativeIdentity];
-    if (value && old && value !== old) throw new Error(`Orca changed exact ${key}`);
+  const workspaceId = string(r.worker?.worktreeId) ?? string(r.projection?.workspace?.id) ?? string(r.worktree?.id) ?? string(r.workspace);
+  if (workspaceId && record.identity.workspaceId && workspaceId !== record.identity.workspaceId) throw new Error("Orca changed exact workspaceId");
+  // All checks precede mutation, including newly learned IDs on partial receipts.
+  for (const [key, value] of Object.entries({ dispatchId, taskId, runId, sessionHandle, workspaceId }))
     if (value) (record.identity as any)[key] = value;
-  }
   record.identity.runtimeId ??= string(reply?._meta?.runtimeId);
   record.state = mapNativeState(r, record.state);
   if (record.identity.dispatchId) record.submission = "tracked";

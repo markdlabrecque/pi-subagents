@@ -7,8 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OrcaAdapter, acceptedTaskReport, boundEvidence, mapNativeState, orcaCLI, orcaExecutable, orcaStateRoot } from "../orca-transport.ts";
-import { smokeFirstRequest, startSmokeStageTwo } from "../scripts/orca-native-smoke-steps.mjs";
-import { nativeReportRecord, nativeTaskRow } from "./fixtures/orca-native-report.mjs";
+import { acceptedSmokeReport, smokeFirstRequest, startSmokeStageTwo } from "../scripts/orca-native-smoke-steps.mjs";
+import { nativeReportRecord, nativeStatusReceipt, nativeTaskRow } from "./fixtures/orca-native-report.mjs";
 
 const request = { requestId: "ticket-stage-1", task: "Implement the ticket", origin: "orca_session_id:original", model: "openai/test", thinking: "high", worktree: "new-child", repo: "id:repo", baseBranch: "develop", workflowId: "ticket", agentId: "implementation" };
 const workspace = { ok: true, result: { worktree: { id: "repo::/ticket", hostId: "local", identity: { key: "exact-ticket-instance" } } } };
@@ -122,6 +122,93 @@ for (const [name, change] of [
 ]) test(`native accepted report rejects ${name}`, () => {
   const record = nativeReportRecord(); change(record);
   assert.equal(acceptedTaskReport(record, record.evidence.report), false);
+});
+
+function statusWithClaim(identity, claim, value) {
+  const reply = nativeStatusReceipt(identity), keys = claim.split(".");
+  let parent = reply.result;
+  for (const key of keys.slice(0, -1)) parent = parent[key] ??= {};
+  parent[keys.at(-1)] = value;
+  return reply;
+}
+
+for (const [claim, value] of [
+  ["dispatch.id", "ctx_foreign"], ["worker.dispatchId", "ctx_foreign"],
+  ["projection.dispatchId", "ctx_foreign"], ["projection.id", "ctx_foreign"], ["dispatchId", "ctx_foreign"],
+  ["dispatch.taskId", "task_foreign"], ["dispatch.task_id", "task_foreign"], ["projection.taskId", "task_foreign"],
+  ["taskId", "task_foreign"], ["task.id", "task_foreign"],
+  ["dispatch.runId", "run_foreign"], ["projection.runId", "run_foreign"], ["runId", "run_foreign"], ["run.id", "run_foreign"],
+  ["worker.agentTerminalHandle", "structworker_foreign"], ["dispatch.assigneeHandle", "structworker_foreign"], ["terminal", "structworker_foreign"],
+]) test(`fresh native attribution rejects conflicting ${claim} even with an intact launch tuple`, () => {
+  const record = nativeReportRecord();
+  record.evidence.status = boundEvidence(statusWithClaim(record.identity, claim, value));
+  const before = structuredClone(record);
+  assert.equal(acceptedTaskReport(record, record.evidence.report), false);
+  assert.deepEqual(record, before, "pure validation never changes raw receipts or identities");
+});
+
+for (const [name, change] of [
+  ["all supported full claims", () => {}],
+  ["no optional projection", r => { delete r.result.projection; }],
+  ["null optional aliases", r => { r.result.dispatch.task_id = null; r.result.projection.runId = null; r.result.worker.agentTerminalHandle = null; }],
+  ["no Run aliases", r => { delete r.result.dispatch.runId; delete r.result.projection.runId; }],
+]) test(`native tuple remains compatible with ${name}`, () => {
+  const record = nativeReportRecord(); delete record.evidence.start;
+  const reply = nativeStatusReceipt(record.identity); change(reply);
+  record.evidence.status = boundEvidence(reply);
+  assert.equal(acceptedTaskReport(record, record.evidence.report), true);
+});
+
+test("foreign projection cannot authorize stage 2 using a genuine retained report/checkpoint after restart", async t => {
+  let contradictory = false, identity;
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") {
+      const reply = nativeStatusReceipt(identity);
+      if (contradictory) {
+        reply.result.projection.dispatchId = "ctx_foreign";
+        reply.result.projection.liveness.verdict = "exited";
+        reply.result.projection.resource = { state: "released", releaseState: "released" };
+      }
+      return reply;
+    }
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [nativeTaskRow(identity, { body: "NATIVE_ORCA_STAGE_1_OK" })] } };
+  });
+  identity = (await f.adapter.start(request)).identity;
+  const first = await f.adapter.reconcile(request.requestId);
+  assert.equal(first.evidence.report.incomplete, false); assert.equal(first.evidence.report.attribution.source, "adapter-native-task-session");
+  assert.equal(acceptedSmokeReport(first, 1), true); assert.equal(first.state.release, "not_requested");
+  const raw = structuredClone(first.evidence.report), restarted = new OrcaAdapter(f.root, f.cli);
+  contradictory = true;
+  const rejected = await restarted.reconcile(request.requestId);
+  assert.deepEqual(rejected.identity, first.identity);
+  assert.deepEqual(rejected.state, { ...first.state, liveness: "unknown" });
+  assert.equal(rejected.observations.error.value.source, "status");
+  assert.equal(rejected.evidence.status.value.result.projection.dispatchId, "ctx_foreign", "raw contradictory source is retained, not rewritten");
+  assert.deepEqual(rejected.evidence.report, raw); assert.equal(acceptedSmokeReport(rejected, 1), true, "historical report remains valid, but is not current release proof");
+  await assert.rejects(startSmokeStageTwo(restarted, request.requestId, { requestId: "ticket-stage-2", task: "Review same checkout", origin: request.origin }), /Stage 1 needs/);
+  const persisted = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+  assert.deepEqual(persisted.identity, first.identity); assert.deepEqual(persisted.evidence.report, raw);
+  assert.equal(persisted.state.liveness, "unknown"); assert.equal(persisted.state.release, "not_requested");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1, "ZERO second starts");
+  assert.equal(f.calls.filter(c => c.args[1] === "task-list").length, 1, "contradictory status blocks downstream Task reads");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-read").length, 1);
+});
+
+for (const partial of [false, true]) test(`foreign projection Run blocks first capture and atomic identity learning (partial launch: ${partial})`, async t => {
+  const identity = { dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", sessionHandle: "structworker_stage1" };
+  const f = await fixture(t, args => {
+    if (partial && args[1] === "worker-start") return { ok: true, result: { dispatchId: identity.dispatchId, terminal: identity.sessionHandle, workspace: "repo::/ticket" } };
+    if (args[1] === "worker-show") return statusWithClaim(identity, "projection.runId", "run_foreign");
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [nativeTaskRow(identity)] } };
+  });
+  const before = await f.adapter.start(request), rejected = await f.adapter.reconcile(request.requestId);
+  assert.deepEqual(rejected.identity, before.identity, "no newly learned Task/Run or changed exact identity leaks from rejected receipt");
+  assert.deepEqual(rejected.state, { ...before.state, liveness: "unknown" });
+  assert.equal(rejected.observations.error.value.source, "status");
+  assert.equal(rejected.evidence.report, undefined); assert.equal(rejected.observations.report, undefined);
+  assert.equal(f.calls.filter(c => ["worker-read", "task-list"].includes(c.args[1])).length, 0);
+  const persisted = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+  assert.deepEqual(persisted.identity, before.identity); assert.equal(persisted.evidence.report, undefined);
 });
 
 test("native-shaped first report survives output rejection, restart and source expiry with labelled attribution and unchanged raw row", async t => {

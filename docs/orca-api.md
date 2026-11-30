@@ -147,8 +147,22 @@ its `run_id`, when present, the saved Run), while the result must have
 `provenance: "worker_report"`, the native assignment outcome, a nonblank body and
 **both** `reportedBy` and `completedBy` equal to that exact native session handle.
 Identity fields alone, Task status alone, timestamps and message/envelope IDs are
-not substitutes for the native tuple. Explicit contradictory session identities
-in status fail closed. No chat-session/terminal aliases are guessed.
+not substitutes for the native tuple. Every supported present Dispatch, Task, Run
+and session claim is cross-checked against its aliases and the saved exact identity
+**before** learning any new ID or trusting projection outcome/liveness/custody/release.
+This includes `dispatch.task_id`, `projection.id` / `dispatchId` / `taskId` / `runId`,
+the concise launch fields and previously supported `task.id` / `run.id` positions;
+precedence is not permission to ignore a contradictory alias. Fresh and migrated
+report attribution use the same consistency check, including Run claims. Missing/null
+optional aliases are not contradictions; full projection fields are not mandatory
+on concise launches. No chat-session/terminal aliases are guessed.
+
+Contradictory current status follows the source-error path: liveness becomes unknown,
+no downstream output/Task reads are authorized, and stage progression is blocked.
+Known identities and prior outcome/custody/release are not overwritten from that
+receipt. Valid immutable historical report/checkpoint data remains retrievable even
+then, but is **not** proof of current release. A retained checkpoint need not be
+reauthenticated against expired or contradictory transient status to preserve history.
 
 Dispatch-bearing legacy/synthetic results remain supported as direct exact Task /
 Dispatch claims. Any explicit `reportedBy` or `completedBy` must also agree with a
