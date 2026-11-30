@@ -60,8 +60,14 @@ On that native wake, inspect:
 node scripts/orca-native-smoke.mjs status --authorize-live --key "$KEY" --stage 1
 ```
 
-Require an accepted native successful Task report with the correct Dispatch identity
-and `NATIVE_ORCA_STAGE_1_OK`, truthful assignment outcome, and bounded evidence markers.
+Require an accepted native successful Task report attributed to the exact Dispatch /
+Task / session and `NATIVE_ORCA_STAGE_1_OK`, truthful assignment outcome, and complete
+bounded evidence. The native result may omit `dispatchId`: the adapter and smoke share
+[exact native Task/session attribution](orca-api.md#accepted-task-report-attribution),
+using the supported launch/status tuple and exact `reportedBy` / `completedBy`, not
+Task status or a guessed identity. An adapter-owned `attribution` checkpoint is not
+an invented native report property. Foreign/contradictory identities, unverifiable
+relations and incomplete/clipped captures still block this gate.
 Do not infer completion from idle, ready, missing messages, or exit status zero.
 Request stage release and inspect the exact receipt/projection:
 

@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { acceptedSmokeReport, startSmokeStageTwo } from "../scripts/orca-native-smoke-steps.mjs";
+import { nativeReportRecord, nativeTaskRow } from "./fixtures/orca-native-report.mjs";
 
 // Pure script control-flow checks with injected adapter results: no CLI, live-mode
 // acknowledgement, filesystem, timers, workers or worktrees are involved.
 const secondRequest = { requestId: "smoke-stage2", task: "stage 2", model: "openai/test", thinking: "high" };
 function firstStage() {
-  return { submission: "tracked", identity: { host: "local", dispatchId: "ctx_first", sessionHandle: "structworker_first", workspaceId: "repo::/ticket", workspaceSelector: "identity:exact-instance" },
+  return { submission: "tracked", identity: { host: "local", dispatchId: "ctx_first", taskId: "task_first", sessionHandle: "structworker_first", workspaceId: "repo::/ticket", workspaceSelector: "identity:exact-instance" },
     state: { assignment: "succeeded", release: "released", liveness: "exited" },
-    evidence: { report: { truncated: false, incomplete: false, value: { result: JSON.stringify({ provenance: "worker_report", dispatchId: "ctx_first", outcome: "succeeded", body: "NATIVE_ORCA_STAGE_1_OK" }) } } } };
+    evidence: { report: { truncated: false, incomplete: false, value: { id: "task_first", result: JSON.stringify({ provenance: "worker_report", dispatchId: "ctx_first", outcome: "succeeded", body: "NATIVE_ORCA_STAGE_1_OK" }) } } } };
 }
 function secondStage() {
   return { submission: "tracked", identity: { ...firstStage().identity, dispatchId: "ctx_second", sessionHandle: "structworker_second" } };
@@ -68,6 +69,36 @@ for (const [field, value] of [["release", "retained"], ["assignment", "in_progre
     assert.equal(f.starts.length, 0);
   });
 }
+
+function nativeFirstStage() {
+  const first = firstStage(), native = nativeReportRecord();
+  native.identity = { ...native.identity, ...first.identity };
+  native.evidence.start.value.result = { dispatchId: native.identity.dispatchId, taskId: native.identity.taskId, terminal: native.identity.sessionHandle };
+  native.evidence.report.value = nativeTaskRow(native.identity, { body: "NATIVE_ORCA_STAGE_1_OK" });
+  return { ...first, ...native, state: first.state };
+}
+
+test("native-shaped accepted marker uses Task/session attribution without requiring invented Dispatch metadata", async () => {
+  const first = nativeFirstStage(), f = adapter(first);
+  assert.equal(acceptedSmokeReport(first, 1), true);
+  await startSmokeStageTwo(f, "smoke-stage1", secondRequest);
+  assert.equal(f.starts.length, 1); assert.equal(f.starts[0].worktree, first.identity.workspaceSelector);
+  assert.equal(Object.hasOwn(JSON.parse(first.evidence.report.value.result), "dispatchId"), false);
+});
+
+for (const [name, change] of [
+  ["foreign reporter", r => { r.evidence.report.value = nativeTaskRow(r.identity, { body: "NATIVE_ORCA_STAGE_1_OK", reportedBy: "structworker_prior" }); }],
+  ["conflicting explicit Dispatch", r => { r.evidence.report.value = nativeTaskRow(r.identity, { body: "NATIVE_ORCA_STAGE_1_OK", dispatchId: "ctx_prior" }); }],
+  ["unverifiable relation", r => { delete r.evidence.start; }],
+  ["missing marker", r => { r.evidence.report.value = nativeTaskRow(r.identity); }],
+  ["clipped capture", r => { r.evidence.report.truncated = true; }],
+  ["incomplete capture", r => { r.evidence.report.incomplete = true; }],
+]) test(`native-shaped smoke report with ${name} blocks stage 2 without any start`, async () => {
+  const first = nativeFirstStage(); change(first); const f = adapter(first);
+  assert.equal(acceptedSmokeReport(first, 1), false);
+  await assert.rejects(startSmokeStageTwo(f, "smoke-stage1", secondRequest), /Stage 1 needs/);
+  assert.equal(f.starts.length, 0);
+});
 
 test("incomplete or foreign first-stage accepted report never authorizes a new session", async () => {
   for (const change of [e => { e.incomplete = true; }, e => { e.value.result = '{"provenance":"worker_report","dispatchId":"ctx_other","outcome":"succeeded","body":"NATIVE_ORCA_STAGE_1_OK"}'; }]) {

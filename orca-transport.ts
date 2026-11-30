@@ -46,7 +46,11 @@ function canonical(value: any): string {
 }
 const string = (value: unknown): string | undefined => typeof value === "string" && value.length > 0 ? value : undefined;
 const diagnostic = (error: unknown) => String(error).slice(0, 1024);
-export interface Evidence { value?: any; text?: string; truncated: boolean; incomplete: boolean; }
+/** Adapter-owned attribution, never a field invented in the native Task result. */
+export interface ReportAttribution {
+  source: "adapter-native-task-session"; dispatchId: string; taskId: string; sessionHandle: string;
+}
+export interface Evidence { value?: any; text?: string; truncated: boolean; incomplete: boolean; attribution?: ReportAttribution; }
 /** Bounded capture is NOT secret redaction. Never store full transcripts implicitly. */
 export function boundEvidence(value: unknown, limit = 24 * 1024, incomplete = false): Evidence {
   const text = JSON.stringify(value) ?? "null";
@@ -81,6 +85,51 @@ export interface NativeStart {
 }
 export const terminalOutcome = (state: NativeState) => ["succeeded", "failed", "cancelled", "abandoned", "interrupted"].includes(state.assignment);
 
+const nonblank = (value: unknown): value is string => typeof value === "string" && Boolean(value.trim());
+/** Bind a Task and reporter to one native Dispatch using an intact native tuple.
+ * Concise worker-start and full worker-show are both supported public receipts.
+ * Identity fields alone, message IDs and timestamps are not this relation. */
+function nativeReportAttribution(record: OrcaRequest): ReportAttribution | undefined {
+  const { dispatchId, taskId, sessionHandle } = record.identity;
+  if (!nonblank(dispatchId) || !nonblank(taskId) || !nonblank(sessionHandle)) return;
+  for (const evidence of [record.evidence?.status, record.evidence?.start]) {
+    if (evidence?.incomplete !== false || evidence.truncated !== false || evidence.value?.ok !== true) continue;
+    const r = evidence.value.result, d = r?.dispatch;
+    if (!r) continue;
+    // Do not silently select one alias over an explicit contradictory identity.
+    const claims = [[dispatchId, [d?.id, r.dispatchId, r.worker?.dispatchId, r.projection?.dispatchId, r.projection?.id]],
+      [taskId, [d?.taskId, d?.task_id, r.taskId, r.projection?.taskId]],
+      [sessionHandle, [d?.assigneeHandle, r.worker?.agentTerminalHandle, typeof r.terminal === "string" ? r.terminal : undefined]]] as const;
+    if (claims.some(([expected, values]) => values.some(value => value != null && value !== expected))) return;
+    const tuple = (d?.id === dispatchId && d.taskId === taskId && d.assigneeHandle === sessionHandle) ||
+      (r.dispatchId === dispatchId && r.taskId === taskId && r.terminal === sessionHandle);
+    if (tuple) {
+      const proof: ReportAttribution = { source: "adapter-native-task-session", dispatchId, taskId, sessionHandle };
+      return Buffer.byteLength(JSON.stringify(proof)) <= 1024 ? proof : undefined;
+    }
+  }
+}
+function taskReport(task: any): any {
+  try { return typeof task?.result === "string" ? JSON.parse(task.result) : task?.result; } catch { return undefined; }
+}
+/** Structural report validation; callers separately enforce capture completeness.
+ * Kept shared with smoke so its gate cannot demand invented native report fields. */
+export function acceptedTaskReport(record: OrcaRequest, evidence: Evidence): boolean {
+  const task = evidence?.value, { dispatchId, taskId, sessionHandle } = record.identity;
+  const report = taskReport(task);
+  if (!nonblank(dispatchId) || !nonblank(taskId) || task?.id !== taskId ||
+      (task.run_id !== undefined && task.run_id !== record.identity.runId) ||
+      report?.provenance !== "worker_report" || report.outcome !== record.state.assignment || !nonblank(report.body)) return false;
+  for (const key of ["reportedBy", "completedBy"]) if (Object.hasOwn(report, key) &&
+      (!nonblank(sessionHandle) || report[key] !== sessionHandle)) return false;
+  // Dispatch-bearing legacy/synthetic receipts remain direct claims; a present
+  // but null/empty/foreign Dispatch never falls back to session attribution.
+  if (Object.hasOwn(report, "dispatchId")) return report.dispatchId === dispatchId;
+  const proof = evidence.attribution ?? nativeReportAttribution(record);
+  return nonblank(sessionHandle) && report.reportedBy === sessionHandle && report.completedBy === sessionHandle &&
+    proof?.source === "adapter-native-task-session" && proof.dispatchId === dispatchId && proof.taskId === taskId && proof.sessionHandle === sessionHandle;
+}
+
 /** No screen/exit-code inference; keep native outcome, liveness and custody separate. */
 export function mapNativeState(result: any, previous?: NativeState): NativeState {
   const projection = result?.projection;
@@ -101,13 +150,15 @@ function absorb(record: OrcaRequest, reply: any) {
   const taskId = string(r.dispatch?.taskId) ?? string(r.task?.id) ?? string(r.taskId) ?? string(r.projection?.taskId);
   const runId = string(r.dispatch?.runId) ?? string(r.run?.id) ?? string(r.runId) ?? string(r.projection?.runId);
   const workspaceId = string(r.worker?.worktreeId) ?? string(r.projection?.workspace?.id) ?? string(r.worktree?.id) ?? string(r.workspace);
-  for (const [key, value] of Object.entries({ dispatchId, taskId, runId, workspaceId })) {
+  const sessionHandle = string(r.worker?.agentTerminalHandle) ?? string(r.dispatch?.assigneeHandle) ?? string(r.terminal);
+  if ([r.worker?.agentTerminalHandle, r.dispatch?.assigneeHandle, typeof r.terminal === "string" ? r.terminal : undefined]
+    .some(value => value != null && value !== sessionHandle)) throw new Error("Orca returned conflicting session identities");
+  for (const [key, value] of Object.entries({ dispatchId, taskId, runId, workspaceId, sessionHandle })) {
     const old = record.identity[key as keyof NativeIdentity];
     if (value && old && value !== old) throw new Error(`Orca changed exact ${key}`);
     if (value) (record.identity as any)[key] = value;
   }
   record.identity.runtimeId ??= string(reply?._meta?.runtimeId);
-  record.identity.sessionHandle ??= string(r.worker?.agentTerminalHandle) ?? string(r.dispatch?.assigneeHandle) ?? string(r.terminal);
   record.state = mapNativeState(r, record.state);
   if (record.identity.dispatchId) record.submission = "tracked";
 }
@@ -352,12 +403,6 @@ export class OrcaAdapter {
     try { await this.write(record.requestId, `capture-${kind}-${grade}.json`, evidence, true); }
     catch (error: any) { if (error.code !== "EEXIST") throw error; }
   }
-  private exactReport(record: OrcaRequest, task: any) {
-    let report: any;
-    try { report = typeof task?.result === "string" ? JSON.parse(task.result) : task?.result; } catch {}
-    return task?.id === record.identity.taskId && report?.provenance === "worker_report" &&
-      report.dispatchId === record.identity.dispatchId && report.outcome === record.state.assignment && typeof report.body === "string" && Boolean(report.body.trim());
-  }
   private usableOutput(record: OrcaRequest, output: any) {
     return output?.ok === true && output.result && typeof output.result === "object" && !Array.isArray(output.result) && output.result.available !== false &&
       (!output.result.dispatchId || output.result.dispatchId === record.identity.dispatchId);
@@ -373,8 +418,10 @@ export class OrcaAdapter {
     // an earlier in-progress capture merely because the latest outcome changed.
     if (output && (this.usableOutput(record, output.value) || legacyClip) && !await existing("output", 3))
       await this.capture(record, "output", output, legacyClip ? 0 : terminalOutcome(record.state) ? (output.incomplete ? 1 : 2) : 0);
-    if (report && this.exactReport(record, report.value) && !await existing("report", 2))
+    if (report && acceptedTaskReport(record, report) && !await existing("report", 2)) {
+      if (!Object.hasOwn(taskReport(report.value), "dispatchId")) report.attribution ??= nativeReportAttribution(record);
       await this.capture(record, "report", report, report.incomplete ? 0 : 1);
+    }
   }
   async reconcile(id: string): Promise<OrcaRequest> {
     await this.honorCancellation(id);
@@ -431,8 +478,13 @@ export class OrcaAdapter {
             const tasks = await this.cli(["orchestration", "task-list", "--run", record.identity.runId]);
             const rows = tasks.result?.tasks;
             const task = Array.isArray(rows) ? rows.find((t: any) => t.id === record.identity.taskId) : undefined;
-            const exactReport = tasks.ok && this.exactReport(record, task);
-            const report = boundEvidence(task ?? { available: false, diagnostic: "Exact Task result unavailable", receipt: tasks }, 16 * 1024, !exactReport);
+            // Validate the intact row before local clipping; retain the raw row
+            // unchanged and checkpoint only our separately labelled attribution.
+            const exactReport = tasks.ok && acceptedTaskReport(record, { value: task, incomplete: false, truncated: false });
+            const attribution = exactReport && !Object.hasOwn(taskReport(task), "dispatchId") ? nativeReportAttribution(record) : undefined;
+            const report = boundEvidence(task ?? { available: false, diagnostic: "Exact Task result unavailable", receipt: tasks },
+              16 * 1024 - (attribution ? Buffer.byteLength(JSON.stringify(attribution)) : 0), !exactReport);
+            if (attribution) report.attribution = attribution;
             record.observations.report = report;
             record.evidence.report ??= report;
             if (exactReport) captures.push({ kind: "report", evidence: report, grade: report.incomplete ? 0 : 1 });

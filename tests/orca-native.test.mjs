@@ -6,8 +6,9 @@ import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { OrcaAdapter, boundEvidence, mapNativeState, orcaCLI, orcaExecutable, orcaStateRoot } from "../orca-transport.ts";
+import { OrcaAdapter, acceptedTaskReport, boundEvidence, mapNativeState, orcaCLI, orcaExecutable, orcaStateRoot } from "../orca-transport.ts";
 import { smokeFirstRequest, startSmokeStageTwo } from "../scripts/orca-native-smoke-steps.mjs";
+import { nativeReportRecord, nativeTaskRow } from "./fixtures/orca-native-report.mjs";
 
 const request = { requestId: "ticket-stage-1", task: "Implement the ticket", origin: "orca_session_id:original", model: "openai/test", thinking: "high", worktree: "new-child", repo: "id:repo", baseBranch: "develop", workflowId: "ticket", agentId: "implementation" };
 const workspace = { ok: true, result: { worktree: { id: "repo::/ticket", hostId: "local", identity: { key: "exact-ticket-instance" } } } };
@@ -77,6 +78,114 @@ test("observed concise native launch shape preserves workspace/structured handle
   const reconciled = await f.adapter.reconcile(request.requestId);
   assert.equal(reconciled.identity.nativeRequestId, undefined, "read request IDs must never become original mutation IDs");
   assert.equal(reconciled.state.assignment, "in_progress");
+});
+
+for (const source of ["concise-start", "full-status"]) for (const outcome of ["succeeded", "failed"]) test(`native ${outcome} Task reporter binds through exact ${source} tuple without inventing report fields`, () => {
+  const record = nativeReportRecord(); record.state.assignment = outcome;
+  record.evidence.report.value = nativeTaskRow(record.identity, { outcome });
+  const raw = structuredClone(record.evidence.report.value);
+  if (source === "full-status") {
+    delete record.evidence.start;
+    record.evidence.status = boundEvidence({ ok: true, result: { dispatch: {
+      id: record.identity.dispatchId, taskId: record.identity.taskId, assigneeHandle: record.identity.sessionHandle,
+    } } });
+  }
+  assert.equal(acceptedTaskReport(record, record.evidence.report), true);
+  assert.deepEqual(record.evidence.report.value, raw);
+  assert.equal(Object.hasOwn(JSON.parse(raw.result), "dispatchId"), false);
+});
+
+for (const [name, change] of [
+  ["prior reporter", r => { r.evidence.report.value = nativeTaskRow(r.identity, { reportedBy: "structworker_prior" }); }],
+  ["foreign completer", r => { r.evidence.report.value = nativeTaskRow(r.identity, { completedBy: "structworker_foreign" }); }],
+  ["prior result", r => { r.evidence.report.value = nativeTaskRow(r.identity, { reportedBy: "structworker_prior", completedBy: "structworker_prior" }); }],
+  ["foreign explicit Dispatch", r => { r.evidence.report.value = nativeTaskRow(r.identity, { dispatchId: "ctx_foreign" }); }],
+  ["null explicit Dispatch", r => { r.evidence.report.value = nativeTaskRow(r.identity, { dispatchId: null }); }],
+  ["matching Dispatch but foreign session", r => { r.evidence.report.value = nativeTaskRow(r.identity, { dispatchId: r.identity.dispatchId, reportedBy: "structworker_prior" }); }],
+  ["matching Dispatch but foreign completedBy", r => { r.evidence.report.value = nativeTaskRow(r.identity, { dispatchId: r.identity.dispatchId, completedBy: "structworker_prior" }); }],
+  ["missing reporter", r => { r.evidence.report.value = nativeTaskRow(r.identity, { reportedBy: undefined }); }],
+  ["missing completer", r => { r.evidence.report.value = nativeTaskRow(r.identity, { completedBy: undefined }); }],
+  ["unknown session", r => { delete r.identity.sessionHandle; }],
+  ["identity without native relation", r => { delete r.evidence.start; }],
+  ["clipped native relation", r => { r.evidence.start.truncated = true; }],
+  ["incomplete native relation", r => { r.evidence.start.incomplete = true; }],
+  ["foreign Task", r => { r.evidence.report.value.id = "task_foreign"; }],
+  ["unknown Task", r => { delete r.identity.taskId; }],
+  ["foreign Run", r => { r.evidence.report.value.run_id = "run_foreign"; }],
+  ["outcome mismatch", r => { r.evidence.report.value = nativeTaskRow(r.identity, { outcome: "failed" }); }],
+  ["wrong provenance", r => { r.evidence.report.value = nativeTaskRow(r.identity, { provenance: "terminal_text" }); }],
+  ["blank body", r => { r.evidence.report.value = nativeTaskRow(r.identity, { body: " " }); }],
+  ["invalid result JSON", r => { r.evidence.report.value.result = "{"; }],
+  ["contradictory projection Dispatch", r => { r.evidence.start.value.result.projection = { dispatchId: "ctx_foreign" }; }],
+  ["contradictory native session", r => { r.evidence.start.value.result.worker = { agentTerminalHandle: "structworker_prior" }; }],
+  ["foreign adapter attribution", r => { r.evidence.report.attribution = { source: "adapter-native-task-session", ...r.identity, dispatchId: "ctx_foreign" }; }],
+]) test(`native accepted report rejects ${name}`, () => {
+  const record = nativeReportRecord(); change(record);
+  assert.equal(acceptedTaskReport(record, record.evidence.report), false);
+});
+
+test("native-shaped first report survives output rejection, restart and source expiry with labelled attribution and unchanged raw row", async t => {
+  let expired = false;
+  const identity = { dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", sessionHandle: "structworker_stage1" }, row = nativeTaskRow(identity);
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-start") return { ok: true, result: { dispatchId: identity.dispatchId, taskId: identity.taskId, runId: identity.runId, terminal: identity.sessionHandle, workspace: "repo::/ticket" } };
+    if (args[1] === "worker-show") return expired ? { ok: false, error: { code: "source_expired" } } : receipt("succeeded");
+    if (args[1] === "worker-read") throw Error("synthetic output transport unavailable");
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [row] } };
+  });
+  await f.adapter.start(request); const first = await f.adapter.reconcile(request.requestId);
+  assert.equal(first.evidence.report.incomplete, false); assert.deepEqual(first.evidence.report.value, row);
+  assert.deepEqual(first.evidence.report.attribution, { source: "adapter-native-task-session", dispatchId: identity.dispatchId, taskId: identity.taskId, sessionHandle: identity.sessionHandle });
+  assert.equal(first.identity.nativeRequestId, undefined, "message ID is never a native mutation ID");
+  assert.equal(first.observations.output.incomplete, true);
+  expired = true;
+  const restarted = new OrcaAdapter(f.root, f.cli), saved = await restarted.reconcile(request.requestId);
+  assert.deepEqual(saved.evidence.report, first.evidence.report);
+  delete saved.evidence.start; delete saved.evidence.status;
+  assert.equal(acceptedTaskReport(saved, saved.evidence.report), true, "durable adapter checkpoint survives loss of transient tuple sources");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+  assert.equal(f.calls.filter(c => c.args[1] === "task-list").length, 1);
+});
+
+test("old incomplete native report capture refreshes into genuine complete capture without changed parameters or replayed start", async t => {
+  const row = nativeTaskRow({ dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", sessionHandle: "structworker_stage1" });
+  const f = await fixture(t, args => args[1] === "worker-show" ? receipt("succeeded") : args[1] === "task-list" ? { ok: true, result: { tasks: [row] } } : undefined);
+  const old = await f.adapter.start(request);
+  old.state.assignment = "succeeded"; old.evidence.status = boundEvidence(receipt("succeeded"));
+  old.evidence.report = boundEvidence(row, 16 * 1024, true); old.observations.report = old.evidence.report;
+  const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"), "evidence");
+  await writeFile(path.join(dir, "status.json"), JSON.stringify(old));
+  await writeFile(path.join(dir, "capture-report-0.json"), JSON.stringify(old.evidence.report));
+  const restarted = new OrcaAdapter(f.root, f.cli);
+  assert.equal((await restarted.start(request)).evidence.report.incomplete, true, "retrieval alone never rewrites completeness");
+  const valid = await restarted.reconcile(request.requestId);
+  assert.equal(valid.evidence.report.incomplete, false); assert.equal(valid.evidence.report.truncated, false);
+  assert.deepEqual(valid.evidence.report.value, row); assert.equal(acceptedTaskReport(valid, valid.evidence.report), true);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("native report attribution cannot turn clipped capture into accepted completion; later intact source can improve it", async t => {
+  let clipped = true;
+  const identity = { dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", sessionHandle: "structworker_stage1" };
+  const f = await fixture(t, args => args[1] === "worker-show" ? receipt("succeeded") : args[1] === "task-list" ? { ok: true, result: { tasks: [nativeTaskRow(identity, { body: clipped ? "多".repeat(20000) : "intact report" })] } } : undefined);
+  await f.adapter.start(request); const first = await f.adapter.reconcile(request.requestId);
+  assert.equal(first.evidence.report.truncated, true); assert.equal(first.evidence.report.incomplete, true);
+  assert.equal(acceptedTaskReport(first, first.evidence.report), false);
+  clipped = false; const later = await f.adapter.reconcile(request.requestId);
+  assert.equal(later.evidence.report.incomplete, false); assert.equal(acceptedTaskReport(later, later.evidence.report), true);
+});
+
+for (const conflict of ["assignee", "both"]) test(`native status ${conflict} session change blocks report-source lookup`, async t => {
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") {
+      const reply = receipt("succeeded"); reply.result.dispatch.assigneeHandle = "structworker_foreign";
+      if (conflict === "both") reply.result.worker.agentTerminalHandle = "structworker_foreign";
+      return reply;
+    }
+  });
+  await f.adapter.start(request); const saved = await f.adapter.reconcile(request.requestId);
+  assert.equal(saved.state.liveness, "unknown"); assert.equal(saved.identity.sessionHandle, "structworker_stage1");
+  assert.equal(saved.evidence.report, undefined); assert.equal(f.calls.filter(c => c.args[1] === "task-list").length, 0);
 });
 
 test("same request and parameters replays after completion/restart; parameter changes reject", async t => {

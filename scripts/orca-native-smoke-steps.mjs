@@ -1,5 +1,7 @@
 // Pure smoke request/control flow: imported by the CLI and cheap local tests.
 // Importing this module never calls Orca, creates files or authorizes live work.
+import { acceptedTaskReport } from "../orca-transport.ts";
+
 const nonempty = value => typeof value === "string" && Boolean(value.trim());
 const tracked = record => record?.submission === "tracked" && record.identity?.host === "local" &&
   ["dispatchId", "sessionHandle", "workspaceId", "workspaceSelector"].every(key => nonempty(record.identity[key])) &&
@@ -7,10 +9,9 @@ const tracked = record => record?.submission === "tracked" && record.identity?.h
 
 export function acceptedSmokeReport(record, stage) {
   const evidence = record.evidence?.report, raw = evidence?.value?.result;
-  if (evidence?.incomplete !== false || evidence?.truncated !== false) return false;
+  if (evidence?.incomplete !== false || evidence?.truncated !== false || !acceptedTaskReport(record, evidence)) return false;
   let report; try { report = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return false; }
-  return report?.provenance === "worker_report" && report.dispatchId === record.identity.dispatchId &&
-    report.outcome === "succeeded" && typeof report.body === "string" && report.body.includes(`NATIVE_ORCA_STAGE_${stage}_OK`);
+  return report?.outcome === "succeeded" && typeof report.body === "string" && report.body.includes(`NATIVE_ORCA_STAGE_${stage}_OK`);
 }
 
 export async function startSmokeStageTwo(adapter, firstRequestId, request) {

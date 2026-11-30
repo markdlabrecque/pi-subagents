@@ -136,6 +136,42 @@ completion or extracted PTY screen.
   Native worker_done delivery is managed by Orca; this field does not claim delivery
   merely because the worker reported or the CLI exited zero.
 
+## Accepted Task-report attribution
+
+A supported native Task result need not contain `dispatchId`. For that shape the
+adapter requires an intact native relation: concise `worker-start` returns
+`dispatchId`, `taskId`, `terminal`; full `worker-show` returns
+`dispatch.id`, `dispatch.taskId`, `dispatch.assigneeHandle`. Either tuple must match
+the saved Dispatch/Task/session exactly. The Task row ID must match that Task (and
+its `run_id`, when present, the saved Run), while the result must have
+`provenance: "worker_report"`, the native assignment outcome, a nonblank body and
+**both** `reportedBy` and `completedBy` equal to that exact native session handle.
+Identity fields alone, Task status alone, timestamps and message/envelope IDs are
+not substitutes for the native tuple. Explicit contradictory session identities
+in status fail closed. No chat-session/terminal aliases are guessed.
+
+Dispatch-bearing legacy/synthetic results remain supported as direct exact Task /
+Dispatch claims. Any explicit `reportedBy` or `completedBy` must also agree with a
+known session; a present null/empty/foreign `dispatchId` never takes the native
+session-only path. Missing, prior-attempt or contradictory attribution is incomplete.
+
+For a validated session-only result, the capture wrapper adds
+`evidence.report.attribution = { source: "adapter-native-task-session", dispatchId,
+taskId, sessionHandle }`. This is an **adapter-owned checkpoint**, not a native
+receipt, mutation ID, signature or resource-ownership claim. The raw Task row/result
+stays unchanged in `value` when it fits; no `dispatchId` is inserted into native
+report JSON. The checkpoint survives source expiry alongside the immutable capture
+and must still match the saved identities and raw reporter/completer. Its maximum
+size is 1 KiB; fresh captures reserve that space from the report payload budget.
+Migrated snapshots retain their already-bounded raw payload plus that checkpoint.
+Clipped data remains `text` with incomplete/truncated markers, never accepted by
+smoke merely because attribution exists. An old incomplete observation/capture may
+be superseded by a genuinely validated intact capture on reconciliation, without
+changing parameters or replaying start; retrieval alone does not flip completeness.
+The smoke uses this same attribution validator plus its complete successful marker,
+release/liveness and same-checkout/fresh-session conditions. No gate auto-releases
+or starts another stage during ordinary reconciliation.
+
 ## Durable replay, recovery and deletion
 
 The ledger is `$XDG_STATE_HOME/pi-subagents/orca/` (default
