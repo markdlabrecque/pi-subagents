@@ -171,6 +171,16 @@ report attribution use the same consistency check, including Run claims. Missing
 optional aliases are not contradictions; full projection fields are not mandatory
 on concise launches. No chat-session/terminal aliases are guessed.
 
+Supported workspace **addresses** are also cross-checked together and against any
+saved `workspaceId` before learning identities, trusting state or deriving fresh
+native-tuple attribution: `worker.worktreeId`, `projection.workspace.id`, concise
+`workspace` string and the existing `worktree.id` compatibility fallback. This is
+not a claim that all positions occur together in native output. Missing/null aliases
+remain optional. Names, display labels and cwd are not address claims. Native
+resolution of `id:` / `identity:` / `folder:` selectors remains separate: selector
+syntax is not compared literally to bare addresses, and exact replay fingerprints
+are unchanged. Bounded raw receipts and existing historical checkpoints stay intact.
+
 Contradictory current status follows the source-error path: liveness becomes unknown,
 no downstream output/Task reads are authorized, and stage progression is blocked.
 Known identities and prior outcome/custody/release are not overwritten from that

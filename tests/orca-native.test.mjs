@@ -160,13 +160,13 @@ for (const [name, change] of [
   assert.equal(acceptedTaskReport(record, record.evidence.report), true);
 });
 
-test("foreign projection cannot authorize stage 2 using a genuine retained report/checkpoint after restart", async t => {
+for (const [claim, value] of [["projection.dispatchId", "ctx_foreign"], ["projection.workspace.id", "repo::/other-ticket"]])
+test(`foreign ${claim} cannot authorize stage 2 using a genuine retained report/checkpoint after restart`, async t => {
   let contradictory = false, identity;
   const f = await fixture(t, args => {
     if (args[1] === "worker-show") {
-      const reply = nativeStatusReceipt(identity);
+      const reply = contradictory ? statusWithClaim(identity, claim, value) : nativeStatusReceipt(identity);
       if (contradictory) {
-        reply.result.projection.dispatchId = "ctx_foreign";
         reply.result.projection.liveness.verdict = "exited";
         reply.result.projection.resource = { state: "released", releaseState: "released" };
       }
@@ -184,7 +184,7 @@ test("foreign projection cannot authorize stage 2 using a genuine retained repor
   assert.deepEqual(rejected.identity, first.identity);
   assert.deepEqual(rejected.state, { ...first.state, liveness: "unknown" });
   assert.equal(rejected.observations.error.value.source, "status");
-  assert.equal(rejected.evidence.status.value.result.projection.dispatchId, "ctx_foreign", "raw contradictory source is retained, not rewritten");
+  assert.equal(claim.split(".").reduce((r, key) => r[key], rejected.evidence.status.value.result), value, "raw contradictory source is retained, not rewritten");
   assert.deepEqual(rejected.evidence.report, raw); assert.equal(acceptedSmokeReport(rejected, 1), true, "historical report remains valid, but is not current release proof");
   await assert.rejects(startSmokeStageTwo(restarted, request.requestId, { requestId: "ticket-stage-2", task: "Review same checkout", origin: request.origin }), /Stage 1 needs/);
   const persisted = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
@@ -193,6 +193,95 @@ test("foreign projection cannot authorize stage 2 using a genuine retained repor
   assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1, "ZERO second starts");
   assert.equal(f.calls.filter(c => c.args[1] === "task-list").length, 1, "contradictory status blocks downstream Task reads");
   assert.equal(f.calls.filter(c => c.args[1] === "worker-read").length, 1);
+  for (const action of ["stop", "release"]) {
+    await restarted.control(request.requestId, action);
+    await restarted.control(request.requestId, action);
+    const calls = f.calls.filter(c => c.args[1] === `worker-${action}`);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].args.slice(2), ["--dispatch", first.identity.dispatchId], "saved Dispatch remains the control target");
+  }
+});
+
+const workspaceClaims = ["worker.worktreeId", "projection.workspace.id", "worktree.id", "workspace"];
+const workspaceIdentity = { dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", sessionHandle: "structworker_stage1", workspaceId: "repo::/ticket" };
+
+for (const source of ["start", "status"]) for (const known of [false, true]) for (const claim of workspaceClaims)
+test(`workspace consistency rejects fresh ${source} attribution: ${claim}, saved address ${known}`, () => {
+  const record = nativeReportRecord();
+  if (known) record.identity.workspaceId = workspaceIdentity.workspaceId;
+  record.evidence[source] = boundEvidence(statusWithClaim({ ...record.identity, workspaceId: workspaceIdentity.workspaceId }, claim, "repo::/other-ticket"));
+  const before = structuredClone(record);
+  assert.equal(acceptedTaskReport(record, record.evidence.report), false);
+  assert.deepEqual(record, before, "fresh validation does not rewrite native receipts or learn identities");
+});
+
+for (const claim of workspaceClaims.slice(1)) for (const foreign of ["other-repo::/ticket", "repo::/other-ticket"]) {
+  for (const reuse of [false, true]) test(`workspace consistency rejects launch ${claim}=${foreign}, preflight ${reuse}`, async t => {
+    const reply = statusWithClaim(workspaceIdentity, claim, foreign);
+    reply.result.projection.resource = { state: "released", releaseState: "released" };
+    const f = await fixture(t, args => args[1] === "worker-start" ? reply : undefined);
+    const parameters = reuse ? { ...request, worktree: `id:${workspaceIdentity.workspaceId}`, repo: undefined, baseBranch: undefined } : request;
+    const rejected = await f.adapter.start(parameters);
+    assert.equal(rejected.submission, "unknown"); assert.match(rejected.diagnostic, /workspaceId/);
+    for (const key of ["dispatchId", "taskId", "runId", "sessionHandle", "runtimeId"]) assert.equal(rejected.identity[key], undefined, `no partial ${key} learning`);
+    assert.equal(rejected.identity.workspaceId, reuse ? workspaceIdentity.workspaceId : undefined);
+    assert.deepEqual(rejected.state, mapNativeState(undefined), "contradictory launch supplies no projection evidence");
+    assert.deepEqual(rejected.evidence.start.value, reply);
+    const restarted = new OrcaAdapter(f.root, f.cli), calls = f.calls.length;
+    assert.deepEqual(await restarted.get(request.requestId), rejected);
+    assert.deepEqual(await restarted.start(parameters), rejected);
+    assert.equal(f.calls.length, calls, "restart/replay cannot retry the reserved mutation");
+    assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+    assert.equal(f.calls.filter(c => c.args[0] === "worktree").length, reuse ? 1 : 0, "rejected allocation does not resolve a learned winner");
+  });
+  for (const partial of [false, true]) test(`workspace consistency rejects current ${claim}=${foreign}, partial launch ${partial}`, async t => {
+    const reply = statusWithClaim(workspaceIdentity, claim, foreign);
+    reply.result.projection.liveness.verdict = "exited";
+    reply.result.projection.resource = { state: "released", releaseState: "released" };
+    const f = await fixture(t, args => {
+      if (partial && args[1] === "worker-start") return { ok: true, result: { dispatchId: workspaceIdentity.dispatchId, terminal: workspaceIdentity.sessionHandle, workspace: workspaceIdentity.workspaceId } };
+      if (args[1] === "worker-show") return reply;
+    });
+    const before = await f.adapter.start(request), rejected = await f.adapter.reconcile(request.requestId);
+    assert.deepEqual(rejected.identity, before.identity, "no partial Task/Run or workspace learning");
+    assert.deepEqual(rejected.state, { ...before.state, liveness: "unknown" });
+    assert.equal(rejected.observations.error.value.source, "status"); assert.match(rejected.diagnostic, /workspaceId/);
+    assert.deepEqual(rejected.observations.status.value, reply, "raw contradiction is retained unchanged");
+    assert.equal(rejected.evidence.report, undefined);
+    assert.equal(f.calls.filter(c => ["worker-read", "task-list"].includes(c.args[1])).length, 0);
+    const restarted = new OrcaAdapter(f.root, f.cli), calls = f.calls.length;
+    assert.deepEqual(await restarted.get(request.requestId), rejected);
+    assert.deepEqual(await restarted.start(request), rejected);
+    assert.equal(f.calls.length, calls, "logical replay is retrieval, not refresh or mutation");
+  });
+}
+
+for (const [name, make] of [
+  ...workspaceClaims.map(claim => [`only ${claim}`, identity => statusWithClaim({ ...identity, workspaceId: undefined }, claim, workspaceIdentity.workspaceId)]),
+  ["absent aliases", identity => nativeStatusReceipt({ ...identity, workspaceId: undefined })],
+  ["null aliases", identity => { const r = nativeStatusReceipt(identity); r.result.worker.worktreeId = null; r.result.projection.workspace = { id: null }; r.result.worktree = { id: null }; r.result.workspace = null; return r; }],
+  ["null containers", identity => { const r = nativeStatusReceipt(identity); r.result.worker.worktreeId = null; r.result.projection.workspace = null; r.result.worktree = null; r.result.workspace = null; return r; }],
+  ["equal aliases and unrelated displays", identity => { const r = nativeStatusReceipt(identity); r.result.worktree = { id: identity.workspaceId, name: "another-name" }; r.result.workspace = identity.workspaceId; r.result.projection.workspace.displayName = "another-label"; r.result.worker.cwd = "/not-an-address-claim"; return r; }],
+]) test(`workspace consistency accepts ${name}`, async t => {
+  const f = await fixture(t, args => args[1] === "worker-show" ? make(workspaceIdentity) : undefined);
+  await f.adapter.start(request); const accepted = await f.adapter.reconcile(request.requestId);
+  assert.equal(accepted.diagnostic, undefined); assert.equal(accepted.state.assignment, "succeeded");
+  assert.equal(accepted.identity.workspaceId, workspaceIdentity.workspaceId);
+  assert.equal(accepted.identity.workspaceSelector, "identity:exact-ticket-instance");
+  assert.equal(f.calls.filter(c => c.args[1] === "task-list").length, 1);
+});
+
+for (const selector of ["id:repo::/ticket", "folder:synthetic-ticket"]) test(`workspace consistency preserves canonical resolution and exact replay fingerprint: ${selector}`, async t => {
+  const f = await fixture(t), parameters = { ...request, worktree: selector, repo: undefined, baseBranch: undefined };
+  const accepted = await f.adapter.start(parameters);
+  assert.equal(accepted.submission, "tracked"); assert.equal(accepted.identity.workspaceId, workspaceIdentity.workspaceId);
+  assert.equal(accepted.identity.workspaceSelector, "identity:exact-ticket-instance");
+  const launch = f.calls.find(c => c.args[1] === "worker-start");
+  assert.equal(launch.args[launch.args.indexOf("--worktree") + 1], accepted.identity.workspaceSelector);
+  const restarted = new OrcaAdapter(f.root, f.cli), calls = f.calls.length;
+  assert.deepEqual(await restarted.start(parameters), accepted);
+  await assert.rejects(restarted.start({ ...parameters, worktree: accepted.identity.workspaceSelector }), /different parameters/);
+  assert.equal(f.calls.length, calls);
 });
 
 for (const partial of [false, true]) test(`foreign projection Run blocks first capture and atomic identity learning (partial launch: ${partial})`, async t => {

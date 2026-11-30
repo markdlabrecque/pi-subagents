@@ -11,8 +11,10 @@ export function nativeTaskRow(identity, report = {}) {
 export function nativeStatusReceipt(identity) {
   return { ok: true, result: {
     dispatch: { id: identity.dispatchId, taskId: identity.taskId, task_id: identity.taskId, runId: identity.runId, assigneeHandle: identity.sessionHandle },
-    worker: { dispatchId: identity.dispatchId, agentTerminalHandle: identity.sessionHandle },
+    worker: { dispatchId: identity.dispatchId, agentTerminalHandle: identity.sessionHandle,
+      ...(identity.workspaceId ? { worktreeId: identity.workspaceId } : {}) },
     projection: { id: identity.dispatchId, dispatchId: identity.dispatchId, taskId: identity.taskId, runId: identity.runId,
+      ...(identity.workspaceId ? { workspace: { id: identity.workspaceId } } : {}),
       outcome: "succeeded", liveness: { verdict: "live" }, resource: { state: "owned", releaseState: "not_requested" } },
     terminal: null,
   } };

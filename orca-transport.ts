@@ -100,7 +100,7 @@ function controlMutationId(result: any): string | undefined {
   if (claims.some(value => value !== claims[0])) throw new Error("Conflicting explicit control mutation requestId claims");
   return claims[0] as string | undefined;
 }
-type ReceiptIdentity = Pick<NativeIdentity, "dispatchId" | "taskId" | "runId" | "sessionHandle">;
+type ReceiptIdentity = Pick<NativeIdentity, "dispatchId" | "taskId" | "runId" | "sessionHandle" | "workspaceId">;
 /** Validate every supported present claim before learning any identity or trusting
  * projection state. Missing/null aliases are not claims; no full shape is required.
  * Used for both status absorption and fresh/migrated report tuple attribution. */
@@ -111,6 +111,8 @@ function checkReceiptIdentity(saved: NativeIdentity, r: any): void {
     ["taskId", [r.dispatch?.taskId, r.dispatch?.task_id, r.task?.id, r.taskId, r.projection?.taskId]],
     ["runId", [r.dispatch?.runId, r.run?.id, r.runId, r.projection?.runId]],
     ["sessionHandle", [r.worker?.agentTerminalHandle, r.dispatch?.assigneeHandle, typeof r.terminal === "string" ? r.terminal : undefined]],
+    // Native address aliases, not input selectors or workspace display labels.
+    ["workspaceId", [r.worker?.worktreeId, r.projection?.workspace?.id, r.worktree?.id, typeof r.workspace === "string" ? r.workspace : undefined]],
   ];
   for (const [key, aliases] of claims) {
     const present = aliases.filter(value => value != null);
@@ -182,7 +184,6 @@ function absorb(record: OrcaRequest, reply: any) {
   const runId = string(r.dispatch?.runId) ?? string(r.run?.id) ?? string(r.runId) ?? string(r.projection?.runId);
   const sessionHandle = string(r.worker?.agentTerminalHandle) ?? string(r.dispatch?.assigneeHandle) ?? string(r.terminal);
   const workspaceId = string(r.worker?.worktreeId) ?? string(r.projection?.workspace?.id) ?? string(r.worktree?.id) ?? string(r.workspace);
-  if (workspaceId && record.identity.workspaceId && workspaceId !== record.identity.workspaceId) throw new Error("Orca changed exact workspaceId");
   // All checks precede mutation, including newly learned IDs on partial receipts.
   for (const [key, value] of Object.entries({ dispatchId, taskId, runId, sessionHandle, workspaceId }))
     if (value) (record.identity as any)[key] = value;
