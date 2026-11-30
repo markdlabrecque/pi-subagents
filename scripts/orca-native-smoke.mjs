@@ -5,7 +5,7 @@ import { mkdir, open, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { OrcaAdapter, orcaCLI, terminalOutcome } from "../orca-transport.ts";
-import { smokeFirstRequest } from "./orca-native-smoke-steps.mjs";
+import { acceptedSmokeReport as accepted, smokeFirstRequest, startSmokeStageTwo } from "./orca-native-smoke-steps.mjs";
 
 const [step, ...raw] = process.argv.slice(2);
 if (!step || step === "--help") {
@@ -31,12 +31,6 @@ if (inside(tmp, stateReal) || inside(await realpath(process.cwd()), stateReal)) 
 const adapter = new OrcaAdapter(path.join(root, "requests"), cli);
 const id = n => `native-smoke:${key}:stage${n}`;
 const print = record => console.log(JSON.stringify(record, null, 2));
-const accepted = (record, n) => {
-  const raw = record.evidence?.report?.value?.result;
-  let report; try { report = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return false; }
-  return report?.provenance === "worker_report" && report.dispatchId === record.identity.dispatchId &&
-    report.outcome === "succeeded" && typeof report.body === "string" && report.body.includes(`NATIVE_ORCA_STAGE_${n}_OK`);
-};
 const prompt = n => `Native owned-Pi smoke stage ${n}. Do not edit, commit, push, merge, deploy, install, change config, delegate or remove any resource. Inspect no credentials. Confirm this task uses this assigned ticket checkout. Report NATIVE_ORCA_STAGE_${n}_OK through the native completion command in your handover preamble, with outcome succeeded only if you can honestly confirm this. Do not run a positional task or open any other session. If reporting or checkout identity is blocked, report failed with the exact blocker. End your turn after the native report.`;
 if (step === "start") {
   const repo = option("--repo"), base = option("--base", "develop");
@@ -50,13 +44,7 @@ if (step === "start") {
   const manifest = JSON.parse(await readFile(path.join(root, "manifest.json"), "utf8"));
   if (manifest.runId !== current.result.run.id || manifest.origin !== origin) throw Error("Use the same authorized originating coordinator and Run; no retargeting");
   if (step === "stage2") {
-    const first = await adapter.reconcile(id(1));
-    if (first.state.assignment !== "succeeded" || first.state.release !== "released" || ["unknown", "unverifiable"].includes(first.state.liveness) || !first.identity.workspaceSelector || !accepted(first, 1))
-      throw Error("Stage 1 needs exact accepted successful report plus proven native release and stable workspace identity; pending/retained/unknown blocks stage 2");
-    const second = await adapter.start({ requestId: id(2), task: prompt(2), origin, runId: manifest.runId, workflowId: key, agentId: "stage2", worktree: first.identity.workspaceSelector, model: manifest.model, thinking: manifest.thinking });
-    if (second.identity.workspaceId !== first.identity.workspaceId || second.identity.sessionHandle === first.identity.sessionHandle || second.identity.dispatchId === first.identity.dispatchId)
-      throw Error("Fresh session or exact ticket checkout reuse unproven; inspect native receipts, do not allocate a replacement");
-    print(second);
+    print(await startSmokeStageTwo(adapter, id(1), { requestId: id(2), task: prompt(2), origin, runId: manifest.runId, workflowId: key, agentId: "stage2", model: manifest.model, thinking: manifest.thinking }));
   } else if (step === "status") {
     const record = await adapter.reconcile(id(stage)); print(record);
     if (record.state.assignment === "succeeded" && !accepted(record, stage)) throw Error("Successful outcome lacks the exact accepted marker/report for this Dispatch; smoke not passed");

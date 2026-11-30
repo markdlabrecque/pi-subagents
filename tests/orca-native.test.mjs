@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OrcaAdapter, boundEvidence, mapNativeState, orcaCLI, orcaExecutable, orcaStateRoot } from "../orca-transport.ts";
-import { smokeFirstRequest } from "../scripts/orca-native-smoke-steps.mjs";
+import { smokeFirstRequest, startSmokeStageTwo } from "../scripts/orca-native-smoke-steps.mjs";
 
 const request = { requestId: "ticket-stage-1", task: "Implement the ticket", origin: "orca_session_id:original", model: "openai/test", thinking: "high", worktree: "new-child", repo: "id:repo", baseBranch: "develop", workflowId: "ticket", agentId: "implementation" };
 const workspace = { ok: true, result: { worktree: { id: "repo::/ticket", hostId: "local", identity: { key: "exact-ticket-instance" } } } };
@@ -253,6 +253,24 @@ test("smoke allocation explicitly skips native setup without changing default ad
   await f.adapter.start(first);
   await assert.rejects(f.adapter.start({ ...first, setup: undefined }), /different parameters/);
   assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("smoke stage 2 fails closed on actual adapter lost-start receipt after successful exact preflight", async t => {
+  let starts = 0;
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-start") { if (++starts === 2) throw Error("lost stage-2 receipt"); return receipt("succeeded", "released"); }
+    if (args[1] === "worker-show") return receipt("succeeded", "released");
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [{ id: "task_stage1", result: JSON.stringify({ provenance: "worker_report", dispatchId: "ctx_stage1", outcome: "succeeded", body: "NATIVE_ORCA_STAGE_1_OK" }) }] } };
+  });
+  await f.adapter.start(request);
+  const secondRequest = { requestId: "smoke-stage-2-lost", task: "Review same checkout", origin: request.origin, model: request.model, thinking: request.thinking };
+  await assert.rejects(startSmokeStageTwo(f.adapter, request.requestId, secondRequest), /unproven.*do not retry/);
+  const saved = await new OrcaAdapter(f.root, f.cli).get(secondRequest.requestId);
+  assert.equal(saved.submission, "unknown");
+  assert.equal(saved.identity.workspaceId, "repo::/ticket");
+  assert.equal(saved.identity.workspaceSelector, "identity:exact-ticket-instance");
+  assert.equal(saved.identity.dispatchId, undefined); assert.equal(saved.identity.sessionHandle, undefined);
+  assert.equal(starts, 2, "one native start per stage, never a replacement after receipt loss");
 });
 
 test("setup is an explicit allocation-only skip policy, never a reuse creation flag", async t => {

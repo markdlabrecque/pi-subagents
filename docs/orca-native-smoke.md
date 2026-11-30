@@ -2,7 +2,8 @@
 
 The implementation's unit/fake-CLI tests are **not live native acceptance**.
 `scripts/orca-native-smoke.mjs` is a bounded executable procedure, not an installer
-and not a test that runs in the commit suite. Preparing/checking the script is
+and not a live test that runs in the commit suite. Its pure request/stage-gate
+helpers and the adapter's fake boundaries are unit-tested without live-mode calls. Preparing/checking the script is
 authorized. Running its live steps, creating assignments or allocating another
 checkout still needs separate scoped authorization from the owner/coordinator.
 
@@ -80,8 +81,12 @@ node scripts/orca-native-smoke.mjs stage2 --authorize-live --key "$KEY"
 ```
 
 Stage 2 uses the returned exact `identity:` selector with no creation/base/name flags.
-It must return a distinct native session and Dispatch in the same workspace. End the
-turn for native worker_done, then inspect its accepted `NATIVE_ORCA_STAGE_2_OK` report:
+Both stages must be tracked submissions with nonempty exact native Dispatch,
+session, workspace ID and stable instance selector. Only then can stage 2 prove a
+distinct session/Dispatch in the identical workspace/instance; missing values are
+not evidence of distinctness. A lost stage-2 launch receipt with only the preflight
+workspace remains unknown and stops here without retry or replacement, preserving
+the ledger for explicit native recovery. End the turn for native worker_done, then inspect its accepted `NATIVE_ORCA_STAGE_2_OK` report:
 
 ```sh
 node scripts/orca-native-smoke.mjs status --authorize-live --key "$KEY" --stage 2
