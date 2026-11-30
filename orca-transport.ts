@@ -1,197 +1,371 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
-import { createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { setTimeout as delay } from "node:timers/promises";
-import { performance } from "node:perf_hooks";
-import { KILL_GRACE_MS } from "./worker-stop.mjs";
-import type { WorkerInvocation, WorkerOutput } from "./herdr-transport.ts";
+import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { homedir } from "node:os";
 
-import { createLaunchPermit, revokeLaunchPermit, LAUNCH_PROTOCOL } from "./orca-launch.mjs";
-
-export interface OrcaRecovery { dir: string; name: string; launchProtocol?: number; localBoot?: { machine: string; boot: string }; }
-
-async function localBoot(): Promise<OrcaRecovery["localBoot"]> {
-  const [machine, boot] = await Promise.all(["/etc/machine-id", "/proc/sys/kernel/random/boot_id"].map(file =>
-    readFile(file, "utf8").then(text => text.trim(), () => "")));
-  return /^[a-f0-9]{32}$/.test(machine) && /^[a-f0-9-]{36}$/.test(boot)
-    ? { machine: createHash("sha256").update(`pi-subagents:${machine}`).digest("hex"), boot } : undefined;
+/** Only CLI subprocesses are owned here. Orca owns every agent/runtime resource. */
+export type OrcaCLI = (args: string[], input?: string) => Promise<any>;
+/** Deliberately independent of Pi's possibly temporary per-session agent dir. */
+export function orcaStateRoot(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
+  const state = env.XDG_STATE_HOME && isAbsolute(env.XDG_STATE_HOME) ? env.XDG_STATE_HOME : join(home, ".local", "state");
+  return join(state, "pi-subagents", "orca");
 }
-
-export async function orcaWorkerStopped(proof: OrcaRecovery): Promise<boolean> {
-  if (await access(join(proof.dir, "stopped")).then(() => true, () => false)) return true;
-  if (proof.launchProtocol === LAUNCH_PROTOCOL && revokeLaunchPermit(proof.dir)) return true;
-  const current = proof.localBoot && await localBoot();
-  return Boolean(current && current.machine === proof.localBoot!.machine && current.boot !== proof.localBoot!.boot);
-}
-export type OrcaCLI = (args: string[]) => Promise<any>;
-const STOP_MS = KILL_GRACE_MS + 2_000;
-const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-
-/** Resolve once. A broken selected executable must never fall through to another build. */
 export function orcaExecutable(env: NodeJS.ProcessEnv, platform = process.platform): string {
   return env.ORCA_CLI_COMMAND || (env.ORCA_DEV_REPO_ROOT ? "orca-dev" : platform === "linux" ? "orca-ide" : "orca");
 }
 export function orcaCLI(env: NodeJS.ProcessEnv, cwd: string): OrcaCLI {
   const command = orcaExecutable(env);
-  return args => new Promise((resolve, reject) => {
-    execFile(command, [...args, "--json"], { env, cwd, timeout: 10_000, maxBuffer: 2 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) return reject(new Error(`${command}: ${error.message}${stderr ? `: ${stderr.trim()}` : ""}`));
-      try {
-        const reply = JSON.parse(stdout);
-        if (!reply.ok) throw new Error(reply.error?.message ?? "Orca refused the request");
-        resolve(reply);
-      } catch (cause) { reject(cause); }
-    });
+  return (args, input) => new Promise((resolve, reject) => {
+    // The public concise start receipt is surface-independent and has been
+    // observed on native structured Pi workers. Full status/read receipts expose
+    // projection/custody. Do not assume an unobserved richer launch shape.
+    const flags = args[0] === "orchestration" && args[1] !== "worker-start" ? ["--full"] : [];
+    const child = execFile(command, [...args, "--environment", "local", "--json", ...flags],
+      { env, cwd, timeout: 90_000, maxBuffer: 2 * 1024 * 1024 }, (error, stdout, stderr) => {
+        // stop_unknown/release_unknown and failed starts legitimately exit nonzero.
+        // Preserve their native receipts instead of throwing away stdout.
+        try {
+          const reply = JSON.parse(stdout);
+          if (typeof reply.ok !== "boolean") throw new Error("missing Orca envelope");
+          resolve(reply);
+        } catch {
+          reject(new Error(`${command}: ${error?.message ?? "invalid JSON response"}${stderr ? `: ${stderr.slice(0, 4096)}` : ""}`));
+        }
+      });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
   });
 }
 
-/** Capture only the handle in the allocation receipt, never a replacement found by title/list. */
-export function ownedOrcaTerminal(reply: any, runtimeId: string, worktreeId: string) {
-  const terminal = reply?.result?.terminal;
-  if (reply?._meta?.runtimeId !== runtimeId || terminal?.worktreeId !== worktreeId ||
-      typeof terminal?.handle !== "string" || !terminal.handle.startsWith("term_") ||
-      terminal.executionHostId !== "local") throw new Error("Orca returned an invalid or foreign worker terminal receipt");
-  return { handle: terminal.handle as string };
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+function canonical(value: any): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.keys(value).filter(k => value[k] !== undefined).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
+  return JSON.stringify(value);
+}
+const string = (value: unknown): string | undefined => typeof value === "string" && value.length > 0 ? value : undefined;
+const diagnostic = (error: unknown) => String(error).slice(0, 1024);
+export interface Evidence { value?: any; text?: string; truncated: boolean; incomplete: boolean; }
+/** Bounded capture is NOT secret redaction. Never store full transcripts implicitly. */
+export function boundEvidence(value: unknown, limit = 24 * 1024, incomplete = false): Evidence {
+  const text = JSON.stringify(value) ?? "null";
+  if (Buffer.byteLength(text) <= limit) return { value, truncated: false, incomplete };
+  // Drop an incomplete final UTF-8 sequence rather than emitting invalid bytes.
+  const bytes = Buffer.from(text); let end = limit;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return { text: bytes.toString("utf8", 0, end), truncated: true, incomplete: true };
+}
+export interface NativeIdentity {
+  dispatchId?: string; taskId?: string; runId?: string; nativeRequestId?: string;
+  workspaceId?: string; workspaceSelector?: string; host: "local";
+  sessionHandle?: string; runtimeId?: string; launchReceiptId?: string;
+}
+export interface NativeState {
+  assignment: string; liveness: string; custody: string; release: string;
+  resultAvailability: "available" | "pending" | "unavailable";
+}
+export interface OrcaRequest {
+  version: 1; requestId: string; fingerprint: string; origin?: string;
+  workflowId?: string; agentId?: string;
+  submission: "submitting" | "tracked" | "unknown" | "rejected";
+  identity: NativeIdentity; state: NativeState; notification: "pending" | "sent" | "unknown";
+  createdAt: string; updatedAt: string; deleted?: true;
+  evidence?: Record<string, Evidence>; diagnostic?: string;
+  operations?: Record<string, { state: "requested" | "recorded" | "unknown"; nativeRequestId?: string; receipt?: Evidence }>;
+}
+export interface NativeStart {
+  requestId: string; task: string; model?: string; thinking?: string; origin?: string;
+  workflowId?: string; agentId?: string;
+  worktree: string; repo?: string; name?: string; baseBranch?: string; runId?: string;
+}
+export const terminalOutcome = (state: NativeState) => ["succeeded", "failed", "cancelled", "abandoned", "interrupted"].includes(state.assignment);
+
+/** No screen/exit-code inference; keep native outcome, liveness and custody separate. */
+export function mapNativeState(result: any, previous?: NativeState): NativeState {
+  const projection = result?.projection;
+  return {
+    assignment: string(projection?.outcome) ?? previous?.assignment ?? "unknown",
+    liveness: string(projection?.liveness?.verdict) ?? "unknown",
+    custody: string(projection?.resource?.state) ?? string(result?.terminalResource?.ownershipState) ?? "unknown",
+    release: string(projection?.resource?.releaseState) ?? string(result?.terminalResource?.releaseState) ?? "unknown",
+    resultAvailability: previous?.resultAvailability ?? "pending",
+  };
+}
+function absorb(record: OrcaRequest, reply: any) {
+  const r = reply?.result;
+  if (!r) return;
+  if (r.projection?.host?.id && r.projection.host.id !== "local") throw new Error("Foreign execution host in local Orca receipt");
+  const dispatchId = string(r.dispatch?.id) ?? string(r.dispatchId) ?? string(r.worker?.dispatchId);
+  if (dispatchId && record.identity.dispatchId && dispatchId !== record.identity.dispatchId) throw new Error("Orca returned a foreign Dispatch receipt");
+  const taskId = string(r.dispatch?.taskId) ?? string(r.task?.id) ?? string(r.taskId) ?? string(r.projection?.taskId);
+  const runId = string(r.dispatch?.runId) ?? string(r.run?.id) ?? string(r.runId) ?? string(r.projection?.runId);
+  const workspaceId = string(r.worker?.worktreeId) ?? string(r.projection?.workspace?.id) ?? string(r.worktree?.id) ?? string(r.workspace);
+  for (const [key, value] of Object.entries({ dispatchId, taskId, runId, workspaceId })) {
+    const old = record.identity[key as keyof NativeIdentity];
+    if (value && old && value !== old) throw new Error(`Orca changed exact ${key}`);
+    if (value) (record.identity as any)[key] = value;
+  }
+  record.identity.runtimeId ??= string(reply?._meta?.runtimeId);
+  record.identity.sessionHandle ??= string(r.worker?.agentTerminalHandle) ?? string(r.dispatch?.assigneeHandle) ?? string(r.terminal);
+  record.state = mapNativeState(r, record.state);
+  if (record.identity.dispatchId) record.submission = "tracked";
 }
 
-export class OrcaDispatch {
-  private runtimeId?: string;
-  private worktreeId?: string;
-  private selector?: string;
-  private owned?: { handle: string };
-  private dir?: string;
-  private pendingTermination = false;
-  private allocationAttempted = false;
-  private runAttempted = false;
-  get terminationUnconfirmed() { return this.pendingTermination; }
-  constructor(private readonly cli: OrcaCLI) {}
-
-  /** Read-only preflight. Only failures here may fall back to headless. */
-  async prepare(): Promise<void> {
-    const reply = await this.cli(["worktree", "current"]);
-    const worktree = reply?.result?.worktree;
-    if (!reply?._meta?.runtimeId || worktree?.hostId !== "local" || !worktree?.id || !worktree.identity?.key)
-      throw new Error("Orca requires an unambiguous local caller workspace and runtime identity");
-    this.runtimeId = reply._meta.runtimeId;
-    this.worktreeId = worktree.id;
-    this.selector = `identity:${worktree.identity.key}`;
+/** Atomic, private durable bookkeeping, NOT a workspace/process manager.
+ * Exclusive request/operation reservations prevent duplicate native mutations even
+ * across processes. Independent evidence snapshots permit restart reconciliation
+ * without stealing locks or resubmitting interrupted operations.
+ */
+export class OrcaAdapter {
+  readonly root: string;
+  private readonly cli: OrcaCLI;
+  constructor(root: string, cli: OrcaCLI) { this.root = root; this.cli = cli; }
+  private directory(id: string) { return join(this.root, hash(id)); }
+  private queues = new Map<string, Promise<unknown>>();
+  private async json(id: string, name: string): Promise<any> {
+    try { return JSON.parse(await readFile(join(this.directory(id), name), "utf8")); }
+    catch (error: any) { if (error.code === "ENOENT") return undefined; throw error; }
   }
-
-  async run(invocation: WorkerInvocation, signal: AbortSignal, output: WorkerOutput,
-    persist: (proof: OrcaRecovery) => Promise<void> = async () => {}): Promise<number> {
-    if (this.runAttempted) throw new Error("An Orca dispatch is one-shot");
-    this.runAttempted = true;
-    if (signal.aborted) return 1;
-    if (!this.selector) throw new Error("Orca preflight was not completed");
-    this.dir = await mkdtemp(join(tmpdir(), "pi-orca-"));
-    const channel = join(this.dir, "lease.sock"), stoppedPath = join(this.dir, "stopped");
-    const server = createServer();
-    let peer: Socket | undefined, hello: any, started = false, finished = false;
-    let outcome: { code: number; error?: string } | undefined;
-    let events = "", offset = 0;
-    const start = () => {
-      if (!hello || !this.owned || started || finished || signal.aborted) return;
-      if (hello.handle !== this.owned.handle) throw new Error("Orca runner connected from an unexpected terminal");
-      started = true; this.pendingTermination = true;
-      const env = Object.fromEntries(Object.entries(invocation.env).filter(([key]) => !key.startsWith("ORCA_")));
-      peer!.write(JSON.stringify({ type: "start", ...invocation, env, stoppedPath }) + "\n");
-    };
-    let channelError: string | undefined;
-    server.on("connection", socket => {
-      if (peer || finished) { socket.destroy(); return; }
-      peer = socket;
-      socket.on("error", () => {});
-      socket.on("close", () => { if (!outcome) channelError = "Orca worker lease lost before exit status"; });
-      createInterface({ input: socket, crlfDelay: Infinity }).on("line", line => {
-        try {
-          const frame = JSON.parse(line);
-          if (frame.type === "hello" && !hello) { hello = frame; start(); }
-          else if (started && frame.type === "exit" && Number.isInteger(frame.code) && frame.code >= 0) {
-            outcome = frame;
-            this.pendingTermination = false; // Runner emits this only after observed child close.
-          }
-          else throw new Error("Unexpected Orca runner frame");
-        } catch (error) { channelError = String(error); socket.destroy(); }
-      });
-    });
-    const drain = async () => {
-      const text = await readFile(join(this.dir!, "events.jsonl"), "utf8").catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return "";
-      });
-      if (text.length < offset || text.length > 50 * 1024 * 1024) throw new Error("Invalid or oversized Orca event stream");
-      const lines = (events + text.slice(offset)).split("\n"); events = lines.pop()!; offset = text.length;
-      for (const line of lines) { JSON.parse(line); output.stdout(`${line}\n`); }
-    };
-    let listening = false;
-    let stopDeadline: number | undefined;
-    try {
-      server.listen(channel); await once(server, "listening"); listening = true;
-      // Create authorization BEFORE publishing recovery proof, even before allocation.
-      createLaunchPermit(this.dir);
-      this.pendingTermination = true;
-      await persist({ dir: this.dir, name: "Orca interactive worker", launchProtocol: LAUNCH_PROTOCOL, localBoot: await localBoot() });
-      if (signal.aborted) return 1;
-      this.allocationAttempted = true;
-      const command = [process.versions.bun ? "node" : process.execPath, join(import.meta.dirname, "orca-worker.mjs"), channel].map(quote).join(" ");
-      const reply = await this.cli(["terminal", "create", "--worktree", this.selector, "--title", "Pi subagent", "--command", command]);
-      this.owned = ownedOrcaTerminal(reply, this.runtimeId!, this.worktreeId!);
-      start();
-      const startupDeadline = performance.now() + 10_000;
-      while (!outcome) {
-        if (signal.aborted) {
-          if (!started) return 1;
-          if (!stopDeadline) { peer?.write('{"type":"stop"}\n'); stopDeadline = performance.now() + STOP_MS; }
-          if (performance.now() >= stopDeadline) throw new Error("Orca worker termination unconfirmed");
-        }
-        if (channelError) throw new Error(channelError);
-        if (!started && performance.now() >= startupDeadline) throw new Error("Orca worker did not connect");
-        await drain(); await delay(50);
-      }
-      await drain();
-      // A runner exit is necessary but not sufficient: only Pi's bridge can attest settlement.
-      const exit = await readFile(join(this.dir, "exit.json"), "utf8").then(JSON.parse).catch(() => undefined);
-      if (outcome.error) output.stderr(`${outcome.error}\n`);
-      const settled = exit?.code === 0 && exit.settled === true && exit.aborted === false && !events;
-      if (outcome.code === 0 && !outcome.error && !settled) output.stderr("Orca Pi did not record successful structured settlement\n");
-      return outcome.code === 0 && !outcome.error && settled ? 0 : 1;
-    } finally {
-      finished = true; peer?.destroy();
-      if (listening) await new Promise<void>(resolve => server.close(() => resolve()));
-      // Race the runner for authorization; sending start is not proof it claimed it.
-      // Only revocation (or observed exit) can authorize a stopped marker.
-      if (revokeLaunchPermit(this.dir)) this.pendingTermination = false;
-      if (this.pendingTermination) {
-        const deadline = stopDeadline ?? performance.now() + STOP_MS;
-        do {
-          if (await access(stoppedPath).then(() => true, () => false)) { this.pendingTermination = false; break; }
-          await delay(50);
-        } while (performance.now() < deadline);
-      }
+  private async write(id: string, name: string, value: unknown, exclusive = false) {
+    const dir = this.directory(id), target = join(dir, name);
+    if (name !== "deleted.json" && await this.json(id, "deleted.json")) throw new Error("Evidence deleted; durable handoff blocked");
+    const temp = exclusive ? target : `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.next`;
+    const file = await open(temp, exclusive ? "wx" : "w", 0o600);
+    try { await file.writeFile(JSON.stringify(value)); await file.sync(); } finally { await file.close(); }
+    if (!exclusive) await rename(temp, target);
+    if (name !== "deleted.json" && await this.json(id, "deleted.json")) {
+      await unlink(target).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
+      throw new Error("Evidence deleted concurrently; durable handoff blocked");
+    }
+    for (const path of [dir, this.root]) {
+      const directory = await open(path, "r"); try { await directory.sync(); } finally { await directory.close(); }
     }
   }
-
-  async cleanup(preserveProof = false): Promise<string | undefined> {
-    const warnings: string[] = [];
-    if (this.owned) {
+  private async save(record: OrcaRequest, name = "record.json") {
+    record.updatedAt = new Date().toISOString();
+    if (name !== "deleted.json" && await this.json(record.requestId, "deleted.json")) throw new Error("Evidence deleted concurrently; handoff blocked");
+    await this.write(record.requestId, name, record);
+  }
+  async get(id: string): Promise<OrcaRequest> {
+    const deleted = await this.json(id, "deleted.json"); if (deleted) return deleted;
+    const record: OrcaRequest | undefined = await this.json(id, "record.json");
+    if (!record) throw new Error(`No complete record for ${id}; an interrupted reservation is unresolved, not permission to resubmit`);
+    for (const name of ["start.json", "status.json"]) {
+      const next = await this.json(id, name);
+      if (next && !(record.identity.dispatchId && !next.identity?.dispatchId)) {
+        record.identity = { ...record.identity, ...next.identity };
+        record.state = next.state; record.submission = next.submission;
+        record.evidence = { ...record.evidence, ...next.evidence };
+        record.diagnostic = next.diagnostic; record.updatedAt = next.updatedAt;
+      }
+    }
+    const cancellation = await this.json(id, "cancellation.json");
+    if (cancellation) { record.evidence ??= {}; record.evidence.cancellation = boundEvidence(cancellation, 4096, cancellation.state === "pending_identity"); }
+    for (const action of ["stop", "release"]) {
+      const operation = await this.json(id, `operation-${action}.json`);
+      if (operation) { record.operations ??= {}; record.operations[action] = operation; }
+    }
+    const notification = await this.json(id, "notification.json");
+    if (notification) {
+      record.notification = notification.state;
+      if (notification.receipt) { record.evidence ??= {}; record.evidence.notification = notification.receipt; }
+    }
+    // A completed deletion wins over concurrently finishing readers/writers.
+    return await this.json(id, "deleted.json") ?? record;
+  }
+  async list(): Promise<OrcaRequest[]> {
+    let names: string[];
+    try { names = await readdir(this.root); } catch (error: any) { if (error.code === "ENOENT") return []; throw error; }
+    return Promise.all(names.filter(n => /^[a-f0-9]{64}$/.test(n)).map(async n => {
       try {
-        // A runtime change invalidates the receipt. Never relist to recover a new handle.
-        const current = await this.cli(["worktree", "current"]);
-        if (current?._meta?.runtimeId !== this.runtimeId) throw new Error("runtime changed; original terminal handle was not closed");
-        // Orca handles are runtime-scoped: close atomically refuses an old handle
-        // with terminal_handle_stale, including a runtime change after preflight.
-        // Never relist/retry against a replacement terminal.
-        const reply = await this.cli(["terminal", "close", "--terminal", this.owned.handle]);
-        if (reply?._meta?.runtimeId !== this.runtimeId || reply?.result?.close?.handle !== this.owned.handle || reply.result.close.ptyKilled !== true)
-          throw new Error("terminal stop was not acknowledged");
-      } catch (error) { warnings.push(`Orca terminal cleanup (${this.owned.handle}): ${String(error)}`); }
-    } else if (this.allocationAttempted) warnings.push("Orca allocation receipt unavailable; no terminal IDs were guessed or closed");
-    if (this.dir && !this.pendingTermination && !preserveProof) await rm(this.dir, { recursive: true, force: true }).catch(error => warnings.push(`Orca bridge cleanup: ${String(error)}`));
-    return warnings.join("; ") || undefined;
+        const record = await this.jsonByDirectory(n);
+        return record;
+      }
+      catch { return { version: 1, requestId: `unresolved-reservation:${n}`, submission: "unknown", diagnostic: "Interrupted durable reservation; do not relaunch" } as OrcaRequest; }
+    }));
+  }
+  private async jsonByDirectory(name: string): Promise<OrcaRequest> {
+    const dir = join(this.root, name);
+    const record = JSON.parse(await readFile(join(dir, "deleted.json"), "utf8").catch((error: any) => {
+      if (error.code !== "ENOENT") throw error;
+      return readFile(join(dir, "record.json"), "utf8");
+    }));
+    return this.get(record.requestId);
+  }
+  private async locked<T>(id: string, action: () => Promise<T>): Promise<T> {
+    const prior = this.queues.get(id) ?? Promise.resolve();
+    const next = prior.catch(() => {}).then(action);
+    this.queues.set(id, next);
+    try { return await next; } finally { if (this.queues.get(id) === next) this.queues.delete(id); }
+  }
+  async start(start: NativeStart): Promise<OrcaRequest> {
+    if (!start.requestId?.trim() || !start.task?.trim()) throw new Error("Orca requires requestId and a nonblank task");
+    if (!start.origin?.trim()) throw new Error("Orca requires an exact originating orchestrator identity");
+    if (!["new-child", "new-top-level"].includes(start.worktree) && !/^(identity:|id:|folder:)/.test(start.worktree))
+      throw new Error("Orca requires a new worktree request or exact identity:/id:/folder: selector; current, names and branches are not exact identities");
+    const allocation = start.worktree.startsWith("new-");
+    if (allocation && !/^id:.+/.test(start.repo ?? "")) throw new Error("New ticket allocation requires an explicit Orca repo id: selector");
+    if (!allocation && (start.repo || start.name || start.baseBranch)) throw new Error("Creation options cannot accompany an existing exact workspace");
+    if (start.thinking && !start.model) throw new Error("Native Orca thinking requires an explicit provider/model");
+    // Origin is captured routing metadata, not a caller-supplied execution parameter.
+    const fingerprint = hash(canonical({ ...start, origin: undefined }));
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    try { await mkdir(this.directory(start.requestId), { mode: 0o700 }); }
+    catch (error: any) {
+      if (error.code !== "EEXIST") throw error;
+      const record = await this.get(start.requestId);
+      if (record.fingerprint !== fingerprint) throw new Error("requestId already belongs to different parameters");
+      return record; // Replay is retrieval, including tombstones, never a new mutation.
+    }
+    const now = new Date().toISOString();
+    const record: OrcaRequest = { version: 1, requestId: start.requestId, fingerprint, origin: start.origin,
+      workflowId: start.workflowId, agentId: start.agentId, submission: "submitting",
+      identity: { host: "local" }, state: mapNativeState(undefined), notification: "pending", createdAt: now, updatedAt: now, evidence: {} };
+    // Persist intent BEFORE any native mutation. Failure leaves the reservation in place.
+    await this.save(record);
+    return this.locked(start.requestId, async () => {
+      const args = ["orchestration", "worker-start", "--agent", "pi", "--spec-file", "-", "--from", start.origin!, "--worktree", start.worktree];
+      for (const [flag, value] of [["--repo", start.repo], ["--name", start.name], ["--base-branch", start.baseBranch],
+        ["--model", start.model], ["--effort", start.thinking], ["--run", start.runId]]) if (value) args.push(flag!, value);
+      try {
+        if (!allocation) {
+          const workspace = await this.cli(["worktree", "show", "--worktree", start.worktree]);
+          const exact = workspace.result?.worktree;
+          if (!workspace.ok || exact?.hostId !== "local" || !exact.id || !exact.identity?.key) {
+            record.submission = "rejected";
+            record.evidence!.workspace = boundEvidence(workspace, 8192);
+            record.diagnostic = "Exact local workspace preflight failed; no worker-start was attempted";
+            await this.save(record, "start.json"); return record;
+          }
+          record.identity.workspaceId = exact.id;
+          record.identity.workspaceSelector = `identity:${exact.identity.key}`;
+          args[args.indexOf("--worktree") + 1] = record.identity.workspaceSelector;
+        }
+        const reply = await this.cli(args, start.task);
+        // Only explicit native mutation IDs are actionable. An envelope ID is
+        // retained separately and never silently used with --retry-request.
+        record.identity.launchReceiptId = string(reply?.id);
+        record.identity.nativeRequestId = string(reply?.result?.requestId);
+        record.evidence!.start = boundEvidence(reply);
+        absorb(record, reply);
+        if (!record.identity.dispatchId) record.submission = "unknown";
+        if (reply.ok === false) record.diagnostic = "Orca refused or could not confirm the start; inspect the native receipt";
+        await this.save(record, "start.json"); // Preserve launch identities before further read-only resolution.
+        if (allocation && record.identity.workspaceId) {
+          const workspace = await this.cli(["worktree", "show", "--worktree", `id:${record.identity.workspaceId}`]);
+          const exact = workspace.result?.worktree;
+          record.evidence!.workspace = boundEvidence(workspace, 8192);
+          if (workspace.ok && exact?.hostId === "local" && exact.id === record.identity.workspaceId && exact.identity?.key)
+            record.identity.workspaceSelector = `identity:${exact.identity.key}`;
+          else record.diagnostic = "Worker tracked, but stable workspace identity remains unresolved; do not allocate another ticket checkout";
+        }
+      } catch (error) {
+        record.submission = record.identity.dispatchId ? "tracked" : "unknown"; record.diagnostic = diagnostic(error);
+        record.evidence!.error = boundEvidence({ error: String(error) }, 4096, true);
+      }
+      await this.save(record, "start.json"); // Failure blocks handoff; surviving .next files remain for recovery.
+      return record;
+    });
+  }
+  async reconcile(id: string): Promise<OrcaRequest> {
+    return this.locked(id, async () => {
+      const record = await this.get(id);
+      if (record.deleted) return record;
+      record.evidence ??= {};
+      if (!record.identity.dispatchId && record.identity.nativeRequestId) {
+        const receipt = await this.cli(["orchestration", "request-show", "--request", record.identity.nativeRequestId]);
+        record.evidence.request = boundEvidence(receipt);
+        // request-show is read-only; absent/pending never authorizes a new start.
+        // Keep the exact request receipt available for explicit recovery; never
+        // invent an absent Dispatch or rerun the original mutation.
+        record.diagnostic = "Submission unresolved; inspect request receipt and recover an exact native Dispatch explicitly";
+      }
+      if (!record.identity.dispatchId) { await this.save(record, "status.json"); return record; }
+      try {
+        const reply = await this.cli(["orchestration", "worker-show", "--dispatch", record.identity.dispatchId]);
+        record.evidence.status = boundEvidence(reply);
+        if (!reply.ok) throw new Error(JSON.stringify(reply.error ?? reply));
+        absorb(record, reply);
+        const output = await this.cli(["orchestration", "worker-read", "--dispatch", record.identity.dispatchId, "--source", "auto", "--limit", "40"]);
+        record.evidence.output = boundEvidence(output, 24 * 1024, Boolean(output.result?.transcript?.limited || output.result?.cursor || output.result?.warnings?.length));
+        record.state.resultAvailability = output.ok ? "available" : "unavailable";
+        // Native Task results are the accepted reports, not an idle screen or transcript ending.
+        if (record.identity.runId && terminalOutcome(record.state)) {
+          const tasks = await this.cli(["orchestration", "task-list", "--run", record.identity.runId]);
+          const rows = tasks.result?.tasks;
+          const task = Array.isArray(rows) ? rows.find((t: any) => t.id === record.identity.taskId) : undefined;
+          let reported: any;
+          try { reported = typeof task?.result === "string" ? JSON.parse(task.result) : task?.result; } catch {}
+          const exactReport = reported?.provenance === "worker_report" && reported.dispatchId === record.identity.dispatchId && reported.outcome === record.state.assignment;
+          record.evidence.report = boundEvidence(task ?? { available: false, diagnostic: "Exact Task result unavailable" }, 16 * 1024, !exactReport);
+        }
+        delete record.diagnostic;
+      } catch (error) {
+        record.state.liveness = "unknown"; record.diagnostic = diagnostic(error);
+        record.evidence.error = boundEvidence({ error: String(error) }, 4096, true);
+      }
+      await this.save(record, "status.json");
+      return record;
+    });
+  }
+  async cancel(id: string): Promise<OrcaRequest> {
+    const record = await this.get(id);
+    if (record.deleted) throw new Error("Evidence deleted; use exact native identities for authorized recovery");
+    await this.write(id, "cancellation.json", { requestedAt: new Date().toISOString(), dispatchId: record.identity.dispatchId,
+      state: record.identity.dispatchId ? "requested" : "pending_identity" });
+    if (record.identity.dispatchId) await this.control(id, "stop");
+    return this.reconcile(id);
+  }
+  /** Relay exact guarded stop/release. No inference from exit status, no worktree cleanup. */
+  async control(id: string, action: "stop" | "release"): Promise<OrcaRequest> {
+    return this.locked(id, async () => {
+      const record = await this.get(id);
+      if (record.deleted) throw new Error("Evidence deleted; use retained exact native identities for authorized recovery");
+      if (!record.identity.dispatchId) throw new Error("Submission unresolved: no exact Dispatch to control");
+      record.operations ??= {};
+      const target = `operation-${action}.json`;
+      try { await this.write(id, target, { state: "unknown" }, true); }
+      catch (error: any) { if (error.code === "EEXIST") return this.get(id); throw error; }
+      record.operations[action] = { state: "requested" };
+      try {
+        const receipt = await this.cli(["orchestration", `worker-${action}`, "--dispatch", record.identity.dispatchId]);
+        record.operations[action] = { state: "recorded", nativeRequestId: string(receipt.result?.requestId), receipt: boundEvidence(receipt) };
+        // Retain native stop/release receipts verbatim. Only worker-show projection
+        // supplies fresh state; success/retained/pending exit codes are not proof.
+      } catch (error) {
+        record.operations[action] = { state: "unknown", receipt: boundEvidence({ error: String(error) }, 4096, true) };
+      }
+      await this.write(id, target, record.operations[action]); return this.get(id);
+    });
+  }
+  /** Native worker_done already notifies the origin immediately. This is a durable
+   * adapter evidence-ready notification, only AFTER evidence persistence succeeds. */
+  async notify(id: string): Promise<OrcaRequest> {
+    return this.locked(id, async () => {
+      const record = await this.get(id);
+      if (record.deleted || !terminalOutcome(record.state) || record.notification !== "pending" || !record.origin) return record;
+      try { await this.write(id, "notification.json", { state: "unknown" }, true); }
+      catch (error: any) { if (error.code === "EEXIST") return this.get(id); throw error; }
+      record.notification = "unknown";
+      const receipt = await this.cli(["orchestration", "send", "--to", record.origin, "--type", "status", "--subject", "Subagent evidence ready",
+        "--body", `Request ${record.requestId}: ${record.state.assignment}; retrieve with subagent action result, transport orca, requestId. Checkout retained; no next stage was launched.`]);
+      record.evidence ??= {}; record.evidence.notification = boundEvidence(receipt, 4096);
+      if (receipt.ok) record.notification = "sent";
+      await this.write(id, "notification.json", { state: record.notification, receipt: record.evidence.notification }); return this.get(id);
+    });
+  }
+  async deleteEvidence(id: string): Promise<OrcaRequest> {
+    return this.locked(id, async () => {
+      const record = await this.get(id);
+      // Keep only admission hash and exact recovery identities/state. No age pruning.
+      const tombstone: OrcaRequest = { version: 1, requestId: record.requestId, fingerprint: record.fingerprint,
+        identity: record.identity, state: record.state, submission: record.submission, notification: record.notification,
+        createdAt: record.createdAt, updatedAt: record.updatedAt, deleted: true };
+      await this.save(tombstone, "deleted.json");
+      for (const name of await readdir(this.directory(id))) if (name !== "deleted.json")
+        await unlink(join(this.directory(id), name)).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
+      return tombstone;
+    });
   }
 }

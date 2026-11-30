@@ -51,7 +51,7 @@ export function resolveExecutionModel({ config, transport, env, platform = proce
     }
   }
   if (selected === "orca") {
-    if (!hasOrcaContext(env, platform)) return fallback("Orca requires a local terminal or structured-session caller context on a non-Windows host", warnings);
+    if (!hasOrcaContext(env, platform)) throw new Error("Explicit Orca selection requires a terminal or structured-session caller context on a non-Windows host; no fallback was attempted");
     return { executionModel: "orca", warnings };
   }
   if (selected === "herdr" || selected === "herdr-tab") {

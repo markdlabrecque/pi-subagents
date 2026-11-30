@@ -12,7 +12,8 @@ import { renderAgentGrid, type AgentCard } from "./widget-layout.ts";
 import { createAgentActivity } from "./activity.ts";
 import { HerdrDispatch, type WorkerInvocation, type WorkerOutput } from "./herdr-transport.ts";
 import { loadExecutionModel, TRANSPORTS } from "./execution-model.ts";
-import { OrcaDispatch, orcaCLI, orcaWorkerStopped, type OrcaRecovery } from "./orca-transport.ts";
+import { OrcaAdapter, orcaCLI, orcaStateRoot, type OrcaRequest } from "./orca-transport.ts";
+import { orcaWorkerStopped, type OrcaRecovery } from "./legacy-orca-recovery.ts";
 import { workerStop } from "./worker-stop.mjs";
 import { READ_ONLY_TOOLS } from "./child-guard.ts";
 import { recoverWorkflowSession } from "./workflow-session.ts";
@@ -149,7 +150,16 @@ const taskSchema = (profiles: boolean) => Type.Object({
   maxTokens: Type.Optional(Type.Integer({ minimum: 1, description: "Optional maximum output tokens override" })),
 });
 const paramsSchema = (profiles: boolean) => Type.Object({
-  action: Type.Optional(Type.Enum(["run", "list", "cancel", "closeAgent", "closeWorkflow"] as const, { type: "string", default: "run" })),
+  action: Type.Optional(Type.Enum(["run", "list", "cancel", "closeAgent", "closeWorkflow", "status", "result", "reconcile", "deleteEvidence"] as const, { type: "string", default: "run" })),
+  requestId: Type.Optional(Type.String({ minLength: 1, description: "Required for native Orca: stable logical request ID. Same ID and parameters retrieves the attempt; intentional reruns need a new ID." })),
+  orca: Type.Optional(Type.Object({
+    worktree: Type.Optional(Type.String({ description: "Native Orca allocation new-child/new-top-level, or exact identity:/id:/folder: selector. Never current/name/branch." })),
+    repo: Type.Optional(Type.String({ description: "Exact Orca repo selector for new ticket allocation" })),
+    name: Type.Optional(Type.String()),
+    baseBranch: Type.Optional(Type.String()),
+    runId: Type.Optional(Type.String()),
+  })),
+
   lifecycle: Type.Optional(Type.Enum(["terminal", "workflow"] as const, { type: "string", default: "terminal" })),
   workflowId: Type.Optional(Type.String({ description: "Stable workflow identifier for workflow lifecycle" })),
   agentId: Type.Optional(Type.String({ description: "Stable role identifier for workflow lifecycle" })),
@@ -157,8 +167,8 @@ const paramsSchema = (profiles: boolean) => Type.Object({
   model: Type.Optional(Type.String({ description: "Optional model override for single mode" })),
   thinking: Type.Optional(Type.Enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, { type: "string", description: "Optional thinking-level override for single mode" })),
   maxTokens: Type.Optional(Type.Integer({ minimum: 1, description: "Optional maximum output tokens override" })),
-  transport: Type.Optional(Type.Enum(TRANSPORTS, { type: "string", description: "Execution model for all workers in this call; overrides subagents.json executionModel. headless (default), herdr, or orca. herdr-tab is a deprecated auto-detect alias. Missing caller context or unavailable Orca CLI before launch warns and uses headless." })),
-  readOnly: Type.Optional(Type.Boolean({ description: "Allow only read, grep, find, and ls (or a narrower profile list); disable extension, skill, prompt template, and MCP discovery" })),
+  transport: Type.Optional(Type.Enum(TRANSPORTS, { type: "string", description: "Execution model for all workers in this call; overrides subagents.json executionModel. headless (default), herdr, or orca. herdr-tab is a deprecated auto-detect alias. Explicit Orca requires native context/capabilities and never falls back." })),
+  readOnly: Type.Optional(Type.Boolean({ description: "Headless/Herdr only: allow read, grep, find, ls (or narrower profile tools) and disable discovery. Native Orca rejects true; its sessions are generic and permissive." })),
   background: Type.Optional(Type.Boolean({ description: "Return immediately and deliver the result later as one follow-up message; works for single, tasks, and chain" })),
   jobId: Type.Optional(Type.String({ description: "Background job id for action cancel" })),
   freshSession: Type.Optional(Type.Boolean({ description: "Start a fresh workflow child context instead of resuming its prior session" })),
@@ -300,6 +310,75 @@ export default function (pi: ExtensionAPI) {
       return { ...s, cwd: s.cwd, agent: profiles ? s.agent! : GENERAL.name };
     });
   };
+  // Native Orca is a separate asynchronous request adapter, never a subprocess stream.
+  // Lazily initialized ONLY after explicit effective selection; no ORCA env autodetection.
+  let nativeAdapter: OrcaAdapter | undefined;
+  let nativeSelected = false;
+  const native = (ctx: ExtensionContext) => nativeAdapter ??= new OrcaAdapter(
+    orcaStateRoot(), orcaCLI(process.env, ctx.cwd));
+  const nativeResult = (records: OrcaRequest[]) => ({
+    content: [{ type: "text" as const, text: JSON.stringify(records, null, 2) }],
+    details: { mode: "orca", results: [], requests: records },
+  });
+  const refreshNative = async (ctx: ExtensionContext) => {
+    const adapter = native(ctx);
+    for (const saved of await adapter.list()) {
+      if (!saved.requestId || saved.deleted || saved.requestId.startsWith("unresolved-reservation:")) continue;
+      try { await adapter.reconcile(saved.requestId); await adapter.notify(saved.requestId); }
+      catch (error) { warn(ctx, `Orca reconciliation unresolved (${saved.requestId}): ${String(error)}`); }
+    }
+  };
+  const nativeExecute = async (params: Static<typeof Params>, signal: AbortSignal | undefined, ctx: ExtensionContext) => {
+    nativeSelected = true;
+    const adapter = native(ctx), action = params.action ?? "run";
+    if (action === "list") return nativeResult((await adapter.list()).filter(r => !params.workflowId || r.workflowId === params.workflowId));
+    if (action === "closeWorkflow" || action === "closeAgent") {
+      if (!params.workflowId && !(action === "closeAgent" && params.requestId)) throw new Error(`${action} requires workflowId, or requestId for a single native closeAgent`);
+      if (action === "closeAgent" && !params.requestId && !params.agentId) throw new Error("closeAgent requires requestId or workflowId plus agentId");
+      const records = params.requestId && action === "closeAgent" ? [await adapter.get(params.requestId)] :
+        (await adapter.list()).filter(r => r.workflowId === params.workflowId && (action !== "closeAgent" || r.agentId === params.agentId));
+      const results: OrcaRequest[] = [];
+      for (const record of records) {
+        let current = await adapter.reconcile(record.requestId);
+        // Native release may refuse unsettled assignments. Guarded stop is requested
+        // explicitly by close; neither receipt ever deletes the ticket checkout.
+        if (!["succeeded", "failed", "cancelled", "abandoned", "interrupted"].includes(current.state.assignment)) {
+          await adapter.control(record.requestId, "stop");
+          current = await adapter.reconcile(record.requestId);
+        }
+        if (["succeeded", "failed", "cancelled", "abandoned", "interrupted"].includes(current.state.assignment)) {
+          await adapter.control(record.requestId, "release");
+          current = await adapter.reconcile(record.requestId);
+        }
+        results.push(current);
+      }
+      return nativeResult(results);
+    }
+    if (!params.requestId?.trim()) throw new Error("Native Orca requires requestId for run/status/result/reconcile/cancel/deleteEvidence");
+    if (["status", "result", "reconcile"].includes(action)) {
+      const record = await adapter.reconcile(params.requestId);
+      // Evidence failures throw before notification; missing origins remain pending.
+      return nativeResult([record.deleted ? record : await adapter.notify(params.requestId)]);
+    }
+    if (action === "deleteEvidence") return nativeResult([await adapter.deleteEvidence(params.requestId)]);
+    if (action === "cancel") return nativeResult([await adapter.cancel(params.requestId)]);
+    if (action !== "run") throw new Error(`Unsupported native Orca action: ${action}`);
+    if (signal?.aborted) throw new Error("Orca submission aborted before launch");
+    if (params.tasks?.length || params.chain?.length) throw new Error("Native Orca accepts one tracked assignment per request; the orchestrator owns batching and stage sequencing");
+    if (params.cwd !== undefined || params.timeoutMinutes !== undefined) throw new Error("Native Orca owns session placement/lifetime; omit cwd and timeoutMinutes and use exact orca.worktree plus supported cancellation");
+    if (params.readOnly === true || params.maxTokens !== undefined || params.workflowMaxTokens !== undefined ||
+        ["agent", "agentScope", "confirmProjectAgents"].some(key => Object.hasOwn(params, key)))
+      throw new Error("Native Orca uses generic permissive Pi sessions; readOnly, profiles/tool allowlists and maxTokens controls are unsupported, not silently enforced");
+    if (!params.task?.trim() || !params.orca?.worktree) throw new Error("Native Orca run requires task and orca.worktree; cwd does not select an Orca checkout");
+    if (params.lifecycle === "workflow" && (!params.workflowId || !params.agentId)) throw new Error("workflow lifecycle requires workflowId and agentId");
+    const origin = process.env.ORCA_TERMINAL_HANDLE?.trim() || (process.env.ORCA_AGENT_SESSION_ID?.trim() ? `orca_session_id:${process.env.ORCA_AGENT_SESSION_ID.trim()}` : undefined);
+    const record = await adapter.start({ requestId: params.requestId, task: params.task, origin,
+      model: params.model, thinking: params.thinking, workflowId: params.workflowId, agentId: params.agentId,
+      worktree: params.orca.worktree, repo: params.orca.repo, name: params.orca.name, baseBranch: params.orca.baseBranch, runId: params.orca.runId });
+    // Never signal a native worker. If the tool is aborted during a tracked
+    // submission, relay guarded stop once its exact receipt has been persisted.
+    return nativeResult([signal?.aborted ? await adapter.cancel(params.requestId) : record]);
+  };
   const active = new Map<string, ActiveTask>();
   const workerStops = new Map<string, (reason: string) => void>();
   const dispatches = new Set<Promise<unknown>>();
@@ -337,7 +416,14 @@ export default function (pi: ExtensionAPI) {
       },
     }));
   };
-  pi.on("session_start", async (_e, ctx) => { widgetCtx = ctx; shuttingDown = false; await removeOldFailedRuns(); updateWidget(); });
+  pi.on("session_start", async (_e, ctx) => {
+    widgetCtx = ctx; shuttingDown = false; await removeOldFailedRuns(); updateWidget();
+    const selection = loadExecutionModel(path.join(getAgentDir(), "subagents.json"), { env: process.env });
+    if (selection.executionModel === "orca") { nativeSelected = true; await refreshNative(ctx); }
+  });
+  // Native worker_done wakes the original orchestrator. Reconcile on its next
+  // turn/restart, not with a polling daemon and never by relaunching work.
+  pi.on("before_agent_start", async (_event, ctx) => { if (nativeSelected) await refreshNative(ctx); });
   pi.on("session_shutdown", async () => {
     shuttingDown = true;
     for (const stop of workerStops.values()) stop("Parent session shut down");
@@ -441,7 +527,7 @@ export default function (pi: ExtensionAPI) {
         const publishActivity = () => activity.update({ model: state.modelUsed, progress: { label: activityTool },
           stats: { turns: activityTurns, toolCalls: activityToolCalls, tokens: activityTokens } });
         let completedSuccessfully = false;
-        let herdr: HerdrDispatch | OrcaDispatch | undefined;
+        let herdr: HerdrDispatch | undefined;
         let cleanupWarning: string | undefined;
         let exitCode: number;
         let diagnostics: string | undefined;
@@ -546,33 +632,13 @@ export default function (pi: ExtensionAPI) {
         else if (workflowLifecycle && closingAgents.has(id)) stop("Agent closed");
         if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
         try {
-          if (execution.executionModel === "orca") {
-            const orca = new OrcaDispatch(orcaCLI(env, ctx.cwd));
-            let available = false;
-            try { await orca.prepare(); available = true; }
-            catch (error) { warn(ctx, `Subagents: Orca unavailable before launch (${String(error)}); using headless.`); }
-            if (available) {
-              herdr = orca;
-              // Preserve all child flags, but attach the interactive TUI to Orca's PTY.
-              const interactiveArgs = args.slice(3);
-              interactiveArgs[interactiveArgs.indexOf("--exclude-tools") + 1] = "subagent,herdr_layout,herdr_agent,herdr_pane";
-              interactiveArgs.splice(interactiveArgs.length - 1, 0, "--extension", path.join(import.meta.dirname, "herdr-bridge.ts"));
-              exitCode = await orca.run({ ...piInvocation(interactiveArgs), cwd: invocation.cwd, env }, controller.signal, outputStream, async proof => {
-                env.PI_SUBAGENT_BRIDGE_DIR = proof.dir;
-                if (workflowLifecycle) await mutateWorkflow(params.workflowId!, async () => {
-                  const current = await readWorkflow(params.workflowId!);
-                  if (!current?.agents[params.agentId!]) throw new Error("Workflow disappeared before Orca launch");
-                  current.agents[params.agentId!].orcaRecovery = proof;
-                  await writeWorkflow(current);
-                });
-              });
-            } else exitCode = await runHeadless(invocation, controller.signal, outputStream);
-          } else if (execution.executionModel === "herdr") {
+          if (execution.executionModel === "orca") throw new Error("Native Orca must use the request adapter, never the subprocess path");
+          if (execution.executionModel === "herdr") {
             herdr = new HerdrDispatch(env);
             exitCode = await herdr.run(invocation, controller.signal, outputStream);
           } else exitCode = await runHeadless(invocation, controller.signal, outputStream);
         } catch (error) {
-          stderr += `${herdr instanceof OrcaDispatch ? "Orca launch/transport failed: " : herdr ? "Herdr launch/transport failed: " : "Child launch failed: "}${error instanceof Error ? error.message : String(error)}\n`;
+          stderr += `${herdr ? "Herdr launch/transport failed: " : "Child launch failed: "}${error instanceof Error ? error.message : String(error)}\n`;
           exitCode = 1;
         } finally {
           workerStops.delete(id);
@@ -621,9 +687,7 @@ export default function (pi: ExtensionAPI) {
           }
           throw error;
         } finally {
-          cleanupWarning = herdr instanceof OrcaDispatch
-            ? await herdr.cleanup(workflowLifecycle && !completedSuccessfully)
-            : await herdr?.cleanup();
+          cleanupWarning = await herdr?.cleanup();
           if (cleanupWarning && (!completedSuccessfully || shuttingDown)) warn(ctx, cleanupWarning);
           // Final persistence can throw after the subprocess already set status=done.
           metrics.finish(state, !completedSuccessfully);
@@ -744,19 +808,22 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "subagent", label: "Subagent",
-    description: `${profiles ? "Delegate to an exact named profile; use list_agent_profiles for discovery." : "Delegate a task to the built-in general-purpose agent; no profile is needed."} Default to single mode. Use tasks only when parallel execution is explicitly requested. Child sessions use normal Pi context and compaction rules, are removed on success, and retained for 24 hours on failure. Maximum ${MAX_TASKS} tasks, ${MAX_CONCURRENCY} concurrent, 30 minute default timeout. Execution defaults to headless; subagents.json executionModel or per-call transport selects headless, herdr, or orca.`,
+    description: `${profiles ? "Delegate to an exact named profile; use list_agent_profiles for discovery." : "Delegate a task to the built-in general-purpose agent; no profile is needed."} Default to single mode. Use tasks only when parallel execution is explicitly requested. Headless/Herdr child sessions use normal Pi context and compaction rules, are removed on success, and retained for 24 hours on failure. Explicit Orca uses generic permissive native Pi workers: one asynchronous tracked assignment per requestId, durable bounded results, exact Orca workspace selectors and no fallback; native worker_done notifies the originating orchestrator. Orca owns sessions and ticket checkouts; close does not delete checkouts. Maximum ${MAX_TASKS} tasks, ${MAX_CONCURRENCY} concurrent, 30 minute default timeout. Execution defaults to headless; subagents.json executionModel or per-call transport selects headless, herdr, or orca.`,
     promptSnippet: "Delegate isolated tasks to one or more subagents",
     promptGuidelines: [
       profiles ? "Use list_agent_profiles to discover exact profile names for subagent." : "Use subagent with a task alone; it runs the built-in general-purpose agent.",
       "Use subagent in single mode unless the user explicitly requests parallel agents.",
       "Do not delegate trivial work; use subagent for bounded tasks benefiting from isolated context.",
-      "Subagents cannot create other subagents. Callers must serialize writing stages in an isolated worktree; parallel same-worktree mutation is unsafe.",
-      "Use readOnly: true for a reviewer that must not make changes. Leave transport unset unless overriding the user's configured transport.",
+      "Headless/Herdr subagents cannot delegate. Orca workers are generic permissive sessions without extension-imposed tool/delegation guards. Callers must serialize writing stages; parallel same-checkout mutation is unsafe.",
+      "Use readOnly: true on headless/Herdr for a reviewer that must not make changes. Orca rejects that control; it does not enforce read-only or profile allowlists. Leave transport unset unless overriding configuration.",
       "Set background: true (any mode) to keep working while the subagent runs; its result arrives later as a follow-up message, so do not poll for it.",
     ],
     parameters: paramsSchema(profiles),
     async execute(_id, params, signal, onUpdate, ctx) {
       widgetCtx = ctx;
+      const execution = loadExecutionModel(path.join(getAgentDir(), "subagents.json"), { transport: params.transport, env: process.env });
+      if (execution.executionModel === "orca") return nativeExecute(params, signal, ctx);
+      if (params.orca || params.requestId || ["status", "result", "reconcile", "deleteEvidence"].includes(params.action ?? "")) throw new Error("Native request actions require explicit effective Orca selection");
       if (!profiles && (["agent", "agentScope", "confirmProjectAgents"].some(key => Object.hasOwn(params, key)) || [...(params.tasks ?? []), ...(params.chain ?? [])].some(item => ["agent", "agentScope", "confirmProjectAgents"].some(key => Object.hasOwn(item, key))))) throw new Error(MIGRATION_ERROR);
       const action = params.action ?? "run";
       if (action === "list") {
@@ -807,6 +874,6 @@ export default function (pi: ExtensionAPI) {
       return dispatch(params, signal, onUpdate, ctx, _id);
     },
     renderCall(args, theme) { const count = args.tasks?.length ?? args.chain?.length ?? 1; return new Text(theme.fg("toolTitle", theme.bold("subagent ")) + theme.fg("accent", count === 1 ? args.agent ?? (profiles ? "single" : "general") : `${count} agents`) + (args.background ? theme.fg("muted", " (background)") : ""), 0, 0); },
-    renderResult(result, _options, theme) { const d = result.details as Details | undefined; if (!d) return new Text("subagent", 0, 0); if (d.jobId) return new Text(theme.fg("muted", d.mode === "management" ? `cancelling ${d.jobId}` : `started ${d.jobId} in background`), 0, 0); const ok = d.results.filter(r => r.status === "done").length; return new Text(theme.fg(ok === d.results.length ? "success" : "warning", `${ok}/${d.results.length} completed`) + "\n" + d.results.map(r => `${r.status === "done" ? "✓" : "✗"} ${r.agent}: ${r.reason ?? (r.output || "").split("\n")[0]}${r.cleanupWarning ? `\n⚠ ${r.cleanupWarning}` : ""}`).join("\n"), 0, 0); },
+    renderResult(result, _options, theme) { if ((result.details as any)?.mode === "orca") return new Text((result.details as any).requests.map((r: OrcaRequest) => `Orca ${r.requestId}: ${r.submission}; outcome ${r.state?.assignment ?? "unknown"}; release ${r.state?.release ?? "unknown"}`).join("\n"), 0, 0); const d = result.details as Details | undefined; if (!d) return new Text("subagent", 0, 0); if (d.jobId) return new Text(theme.fg("muted", d.mode === "management" ? `cancelling ${d.jobId}` : `started ${d.jobId} in background`), 0, 0); const ok = d.results.filter(r => r.status === "done").length; return new Text(theme.fg(ok === d.results.length ? "success" : "warning", `${ok}/${d.results.length} completed`) + "\n" + d.results.map(r => `${r.status === "done" ? "✓" : "✗"} ${r.agent}: ${r.reason ?? (r.output || "").split("\n")[0]}${r.cleanupWarning ? `\n⚠ ${r.cleanupWarning}` : ""}`).join("\n"), 0, 0); },
   });
 }

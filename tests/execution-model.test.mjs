@@ -12,24 +12,25 @@ const fallback = result => {
   assert.ok(result.warnings.some(warning => /using headless/i.test(warning)), "explain the fallback");
 };
 
-test("missing configuration defaults to headless, even inside Herdr", () => {
+test("missing configuration defaults to headless even inside Orca/Herdr", () => {
   for (const config of [undefined, {}, { unrelated: true }]) {
-    assert.deepEqual(resolve(config), { executionModel: "headless", warnings: [] });
+    for (const env of [herdr, { ORCA_TERMINAL_HANDLE: "structworker_caller", ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "chat", ORCA_CLI_COMMAND: "/installed" }])
+      assert.deepEqual(resolve(config, { env }), { executionModel: "headless", warnings: [] });
   }
 });
 
-test("executionModel accepts headless, herdr and context-bound orca", () => {
+test("executionModel accepts headless/herdr and explicit Orca fails visibly without context", () => {
   for (const executionModel of ["headless", "herdr"]) {
     assert.deepEqual(resolve({ executionModel }), { executionModel, warnings: [] });
   }
-  fallback(resolve({ executionModel: "orca" }));
+  assert.throws(() => resolve({ executionModel: "orca" }), /Explicit Orca.*no fallback/);
   for (const env of [{ ORCA_TERMINAL_HANDLE: "term_caller" }, { ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "chat" }]) {
     assert.deepEqual(resolve({ executionModel: "orca" }, { env }), { executionModel: "orca", warnings: [] });
     assert.equal(resolve(null, { transport: "orca", env }).executionModel, "orca");
-    fallback(resolve({ executionModel: "orca" }, { env, platform: "win32" }));
+    assert.throws(() => resolve({ executionModel: "orca" }, { env, platform: "win32" }), /Explicit Orca.*no fallback/);
   }
   for (const env of [{}, { ORCA_ENVIRONMENT: "local" }, { ORCA_STRUCTURED_SESSION: "1" }, { ORCA_AGENT_SESSION_ID: "chat" }, { ORCA_TERMINAL_HANDLE: " " }])
-    fallback(resolve({ executionModel: "orca" }, { env }));
+    assert.throws(() => resolve({ executionModel: "orca" }, { env }), /Explicit Orca.*no fallback/);
 });
 
 test("invalid config shapes and executionModel values warn and fall back", () => {
@@ -75,7 +76,7 @@ test("per-call transport maps to the new models and overrides configuration", ()
     for (const transport of ["headless", "herdr"]) {
       assert.deepEqual(resolve(config, { transport }), { executionModel: transport, warnings: [] });
     }
-    fallback(resolve(config, { transport: "orca" }));
+    assert.throws(() => resolve(config, { transport: "orca" }), /Explicit Orca.*no fallback/);
   }
   const legacy = resolve({ executionModel: "headless" }, { transport: "herdr-tab" });
   assert.equal(legacy.executionModel, "herdr");

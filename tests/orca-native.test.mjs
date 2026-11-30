@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { OrcaAdapter, boundEvidence, mapNativeState, orcaCLI, orcaExecutable, orcaStateRoot } from "../orca-transport.ts";
+
+const request = { requestId: "ticket-stage-1", task: "Implement the ticket", origin: "orca_session_id:original", model: "openai/test", thinking: "high", worktree: "new-child", repo: "id:repo", baseBranch: "develop", workflowId: "ticket", agentId: "implementation" };
+const workspace = { ok: true, result: { worktree: { id: "repo::/ticket", hostId: "local", identity: { key: "exact-ticket-instance" } } } };
+function receipt(outcome = "in_progress", releaseState = "not_requested") {
+  return { id: "launch-envelope", ok: true, _meta: { runtimeId: "runtime" }, result: {
+    requestId: "native-request",
+    dispatch: { id: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", assigneeHandle: "structworker_stage1" },
+    worker: { dispatchId: "ctx_stage1", worktreeId: "repo::/ticket", agentTerminalHandle: "structworker_stage1", state: "ready" },
+    projection: { dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", host: { id: "local" }, workspace: { id: "repo::/ticket" },
+      outcome, liveness: { verdict: "live" }, resource: { state: "owned", releaseState } },
+  } };
+}
+async function fixture(t, handler) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-native-orca-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const calls = [];
+  const cli = async (args, input) => {
+    calls.push({ args, input });
+    if (handler) { const result = await handler(args, input); if (result !== undefined) return result; }
+    if (args[0] === "worktree") return workspace;
+    if (args[1] === "worker-start" || args[1] === "worker-show") return receipt();
+    if (args[1] === "worker-read") return { ok: true, result: { dispatchId: "ctx_stage1", transcript: { messages: [{ role: "assistant", blocks: [{ type: "text", text: "partial output" }] }], limited: true } } };
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [{ id: "task_stage1", result: JSON.stringify({ provenance: "worker_report", outcome: "succeeded", body: "done", dispatchId: "ctx_stage1" }) }] } };
+    return { id: "native-operation", ok: true, result: { state: "retained", processAction: "none" } };
+  };
+  return { root, calls, cli, adapter: new OrcaAdapter(root, cli) };
+}
+
+test("executable selection is stable and never invokes the Linux screen reader", () => {
+  assert.equal(orcaExecutable({}, "linux"), "orca-ide");
+  assert.equal(orcaExecutable({ ORCA_DEV_REPO_ROOT: "/dev" }, "linux"), "orca-dev");
+  assert.equal(orcaExecutable({ ORCA_CLI_COMMAND: "/broken", ORCA_DEV_REPO_ROOT: "/dev" }, "linux"), "/broken");
+});
+
+test("durable root is independent of temporary Pi agent directories and honors absolute XDG state", () => {
+  assert.equal(orcaStateRoot({ PI_CODING_AGENT_DIR: "/tmp/pi-session" }, "/home/test"), "/home/test/.local/state/pi-subagents/orca");
+  assert.equal(orcaStateRoot({ XDG_STATE_HOME: "/durable/state" }, "/home/test"), "/durable/state/pi-subagents/orca");
+  assert.equal(orcaStateRoot({ XDG_STATE_HOME: "relative" }, "/home/test"), "/home/test/.local/state/pi-subagents/orca");
+});
+
+test("native launch submits task exactly once and preserves native background/session identities", async t => {
+  const f = await fixture(t);
+  const record = await f.adapter.start(request);
+  assert.equal(record.submission, "tracked");
+  assert.deepEqual(record.identity, { dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", host: "local", workspaceId: "repo::/ticket", workspaceSelector: "identity:exact-ticket-instance", sessionHandle: "structworker_stage1", nativeRequestId: "native-request", launchReceiptId: "launch-envelope", runtimeId: "runtime" });
+  const [{ args, input }] = f.calls;
+  assert.equal(input, request.task);
+  assert.deepEqual(args, ["orchestration", "worker-start", "--agent", "pi", "--spec-file", "-", "--from", request.origin, "--worktree", "new-child", "--repo", "id:repo", "--base-branch", "develop", "--model", "openai/test", "--effort", "high"]);
+  assert.ok(!args.includes("--terminal") && !args.includes("--focus"));
+  assert.ok(!args.includes(request.task));
+  assert.deepEqual(record.state, { assignment: "in_progress", liveness: "live", custody: "owned", release: "not_requested", resultAvailability: "pending" });
+});
+
+test("observed concise native launch shape preserves workspace/structured handle without fabricating request identity", async t => {
+  // Shape observed from the real coordinator's launch receipt (values anonymized).
+  const concise = { ok: true, result: { dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", state: "ready", agent: "pi", model: "openai/test", effort: "high", mode: "structured", terminal: "structworker_stage1", workspace: "repo::/ticket", next: "Orca wakes you when workers report; end your turn when you're done." } };
+  const f = await fixture(t, args => args[1] === "worker-start" ? concise : undefined);
+  const record = await f.adapter.start(request);
+  assert.equal(record.identity.workspaceId, "repo::/ticket");
+  assert.equal(record.identity.sessionHandle, "structworker_stage1");
+  assert.equal(record.identity.nativeRequestId, undefined);
+  assert.equal(record.state.assignment, "unknown", "ready is not accepted completion");
+  const reconciled = await f.adapter.reconcile(request.requestId);
+  assert.equal(reconciled.identity.nativeRequestId, undefined, "read request IDs must never become original mutation IDs");
+  assert.equal(reconciled.state.assignment, "in_progress");
+});
+
+test("same request and parameters replays after completion/restart; parameter changes reject", async t => {
+  const f = await fixture(t, args => args[1] === "worker-show" ? receipt("succeeded") : undefined);
+  await f.adapter.start(request); await f.adapter.reconcile(request.requestId);
+  const restarted = new OrcaAdapter(f.root, f.cli);
+  assert.equal((await restarted.start({ ...request, origin: "orca_session_id:restarted" })).state.assignment, "succeeded");
+  await assert.rejects(restarted.start({ ...request, task: "changed" }), /different parameters/);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("concurrent adapter instances reserve one submission and cannot turn an in-flight attempt into a duplicate", async t => {
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  let entered;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const f = await fixture(t, async args => { if (args[1] === "worker-start") { entered(); await pending; return receipt(); } });
+  const first = f.adapter.start(request); await ready;
+  const second = await new OrcaAdapter(f.root, f.cli).start(request);
+  assert.equal(second.submission, "submitting"); finish(); await first;
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("interrupted reservation and missing receipts remain unresolved without automatic relaunch", async t => {
+  const f = await fixture(t, args => { if (args[1] === "worker-start") throw Error("lost response"); });
+  assert.equal((await f.adapter.start(request)).submission, "unknown");
+  const restarted = new OrcaAdapter(f.root, f.cli);
+  await restarted.reconcile(request.requestId);
+  assert.equal((await restarted.start(request)).submission, "unknown");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+  const id = "interrupted-before-record";
+  await mkdir(path.join(f.root, createHash("sha256").update(id).digest("hex")));
+  await assert.rejects(restarted.start({ ...request, requestId: id }), /interrupted reservation/);
+  assert.equal((await restarted.list()).filter(r => r.submission === "unknown").length, 2);
+});
+
+test("cancellation with a lost start receipt stays durably pending for exact native recovery", async t => {
+  const f = await fixture(t, args => { if (args[1] === "worker-start") throw Error("lost start receipt"); });
+  await f.adapter.start(request);
+  const result = await f.adapter.cancel(request.requestId);
+  assert.equal(result.submission, "unknown");
+  assert.equal(result.evidence.cancellation.value.state, "pending_identity");
+  assert.equal(result.evidence.cancellation.incomplete, true);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-stop").length, 0);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("nonzero failed-start receipt is preserved with exact identities, never headless retry", async t => {
+  const failure = receipt(); failure.ok = false; failure.result.state = "outcome_unknown";
+  const f = await fixture(t, args => args[1] === "worker-start" ? failure : undefined);
+  const saved = await f.adapter.start(request);
+  assert.equal(saved.identity.dispatchId, "ctx_stage1");
+  assert.equal(saved.evidence.start.value.result.state, "outcome_unknown");
+  assert.match(saved.diagnostic, /could not confirm/);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("exact existing checkout is resolved to its instance; each new stage gets native agent launch not terminal reuse", async t => {
+  let stage = 0;
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-start") {
+      const r = receipt("succeeded", "released"); stage++;
+      if (stage === 2) { r.result.dispatch.id = r.result.worker.dispatchId = r.result.projection.dispatchId = "ctx_stage2"; r.result.dispatch.assigneeHandle = r.result.worker.agentTerminalHandle = "structworker_stage2"; }
+      return r;
+    }
+  });
+  const first = await f.adapter.start(request);
+  await f.adapter.control(request.requestId, "release");
+  const second = await f.adapter.start({ ...request, requestId: "ticket-stage-2", task: "Review the ticket", agentId: "review", worktree: first.identity.workspaceSelector, repo: undefined, baseBranch: undefined });
+  assert.notEqual(first.identity.sessionHandle, second.identity.sessionHandle);
+  assert.notEqual(first.identity.dispatchId, second.identity.dispatchId);
+  assert.equal(first.identity.workspaceId, second.identity.workspaceId);
+  const starts = f.calls.filter(c => c.args[1] === "worker-start");
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].args[starts[1].args.indexOf("--worktree") + 1], first.identity.workspaceSelector);
+  assert.ok(starts.every(c => c.args.includes("--agent") && !c.args.includes("--terminal")));
+  assert.ok(!f.calls.some(c => ["terminal", "rm"].includes(c.args[0]) || c.args[1] === "rm"));
+});
+
+test("placement rejects ambiguous selectors, new-worktree creation flags on reuse and missing model for effort", async t => {
+  const f = await fixture(t);
+  for (const worktree of ["current", "active", "name:ticket", "branch:develop", "/path"]) await assert.rejects(f.adapter.start({ ...request, worktree }), /exact/);
+  await assert.rejects(f.adapter.start({ ...request, repo: undefined }), /explicit Orca repo/);
+  await assert.rejects(f.adapter.start({ ...request, worktree: "identity:ticket" }), /Creation options/);
+  await assert.rejects(f.adapter.start({ ...request, model: undefined }), /thinking requires/);
+  assert.equal(f.calls.length, 0);
+});
+
+test("failed existing-workspace preflight does not launch any assignment", async t => {
+  const f = await fixture(t, args => args[0] === "worktree" ? { ok: false, error: { code: "workspace_missing" } } : undefined);
+  const record = await f.adapter.start({ ...request, repo: undefined, baseBranch: undefined, worktree: "identity:missing" });
+  assert.equal(record.submission, "rejected");
+  assert.ok(!f.calls.some(c => c.args[1] === "worker-start"));
+});
+
+test("native receipt mapping never treats idle, zero exit, retained or pending release as stopped", () => {
+  for (const release of ["retained", "release_pending", "release_unknown", "not_requested"]) {
+    const native = receipt("succeeded", release).result;
+    native.exitCode = 0; native.terminal = { idle: true };
+    assert.deepEqual(mapNativeState(native), { assignment: "succeeded", liveness: "live", custody: "owned", release, resultAvailability: "pending" });
+  }
+  assert.equal(mapNativeState({ state: "released", exitCode: 0 }).release, "unknown");
+  assert.equal(mapNativeState({ state: "ready" }).assignment, "unknown");
+});
+
+for (const action of ["stop", "release"]) {
+  test(`${action} relays exact native operation once; unknown receipt remains separate from assignment outcome`, async t => {
+    const f = await fixture(t, args => args[1] === `worker-${action}` ? { id: `request-${action}`, ok: false, result: { state: `${action}_unknown`, processAction: "closed_agent_terminal" } } : undefined);
+    await f.adapter.start(request);
+    const record = await f.adapter.control(request.requestId, action);
+    assert.equal(record.state.assignment, "in_progress");
+    assert.equal(record.operations[action].receipt.value.result.state, `${action}_unknown`);
+    await new OrcaAdapter(f.root, f.cli).control(request.requestId, action);
+    assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 1);
+    assert.ok(f.calls.filter(c => c.args[1] === `worker-${action}`).every(c => c.args.at(-1) === "ctx_stage1"));
+  });
+}
+
+for (const outcome of ["succeeded", "failed", "cancelled", "interrupted", "abandoned"]) {
+  test(`bounded durable output and exact Task evidence survive restart for ${outcome}`, async t => {
+    const f = await fixture(t, args => {
+      if (args[1] === "worker-show") return receipt(outcome, "retained");
+      if (args[1] === "task-list") return { ok: true, result: { tasks: [{ id: "task_stage1", result: ["succeeded", "failed"].includes(outcome) ? JSON.stringify({ provenance: "worker_report", outcome, dispatchId: "ctx_stage1", body: "native result" }) : null }] } };
+      if (args[1] === "worker-read") return { ok: true, result: { transcript: { messages: [{ text: "x".repeat(100_000) }], limited: true } } };
+    });
+    await f.adapter.start(request); await f.adapter.reconcile(request.requestId);
+    const saved = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+    assert.equal(saved.state.assignment, outcome); assert.equal(saved.state.release, "retained");
+    assert.equal(saved.evidence.output.truncated, true); assert.equal(saved.evidence.output.incomplete, true);
+    assert.ok(Buffer.byteLength(saved.evidence.output.text) <= 24 * 1024);
+    assert.equal(saved.evidence.report.value.id, "task_stage1");
+    assert.equal(saved.evidence.report.incomplete, !["succeeded", "failed"].includes(outcome));
+  });
+}
+
+test("missing or prior-attempt native Task report is marked incomplete, never accepted for the current Dispatch", async t => {
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") return receipt("succeeded");
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [{ id: "task_stage1", result: JSON.stringify({ provenance: "worker_report", dispatchId: "ctx_prior", outcome: "succeeded", body: "prior output" }) }] } };
+  });
+  await f.adapter.start(request);
+  const record = await f.adapter.reconcile(request.requestId);
+  assert.equal(record.evidence.report.incomplete, true);
+  assert.equal(record.state.assignment, "succeeded", "native outcome remains distinct from report availability");
+});
+
+test("explicit evidence deletion leaves minimal durable tombstone that prevents replay execution", async t => {
+  const f = await fixture(t);
+  await f.adapter.start(request); await f.adapter.reconcile(request.requestId);
+  await f.adapter.deleteEvidence(request.requestId);
+  const restarted = new OrcaAdapter(f.root, f.cli);
+  const tombstone = await restarted.start(request);
+  assert.equal(tombstone.deleted, true); assert.equal(tombstone.evidence, undefined); assert.equal(tombstone.origin, undefined);
+  const [dir] = await readdir(f.root);
+  assert.deepEqual(await readdir(path.join(f.root, dir)), ["deleted.json"]);
+  await assert.rejects(restarted.start({ ...request, task: "do more" }), /different parameters/);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+  assert.equal((await restarted.reconcile(request.requestId)).deleted, true);
+});
+
+test("terminal evidence-ready notification targets only stored origin and is not sent twice after restart", async t => {
+  const f = await fixture(t, args => args[1] === "worker-show" ? receipt("failed") : undefined);
+  await f.adapter.start(request); await f.adapter.reconcile(request.requestId);
+  assert.equal((await f.adapter.notify(request.requestId)).notification, "sent");
+  await new OrcaAdapter(f.root, f.cli).notify(request.requestId);
+  const sent = f.calls.filter(c => c.args[1] === "send");
+  assert.equal(sent.length, 1); assert.equal(sent[0].args[sent[0].args.indexOf("--to") + 1], request.origin);
+});
+
+test("missing notification origin and unknown delivery remain pending/retrievable, never retargeted or resent", async t => {
+  const f = await fixture(t, args => { if (args[1] === "worker-show") return receipt("succeeded"); if (args[1] === "send") throw Error("delivery response lost"); });
+  await f.adapter.start(request); await f.adapter.reconcile(request.requestId);
+  await assert.rejects(f.adapter.notify(request.requestId), /response lost/);
+  assert.equal((await new OrcaAdapter(f.root, f.cli).get(request.requestId)).notification, "unknown");
+  await f.adapter.notify(request.requestId);
+  assert.equal(f.calls.filter(c => c.args[1] === "send").length, 1);
+  const [dir] = await readdir(f.root), recordPath = path.join(f.root, dir, "record.json");
+  const record = JSON.parse(await readFile(recordPath, "utf8")); delete record.origin;
+  await writeFile(recordPath, JSON.stringify(record));
+  await rm(path.join(f.root, dir, "notification.json"));
+  assert.equal((await f.adapter.notify(request.requestId)).notification, "pending");
+  assert.equal(f.calls.filter(c => c.args[1] === "send").length, 1);
+});
+
+test("evidence persistence failure preserves earlier record and blocks notification/handoff", async t => {
+  let failurePath;
+  const f = await fixture(t, async args => {
+    if (args[1] === "worker-show") return receipt("succeeded");
+    if (args[1] === "worker-read") { await mkdir(failurePath); return { ok: true, result: { transcript: { messages: [], limited: false } } }; }
+  });
+  await f.adapter.start(request);
+  const [dir] = await readdir(f.root); failurePath = path.join(f.root, dir, "status.json");
+  await assert.rejects(f.adapter.reconcile(request.requestId));
+  assert.ok((await readFile(path.join(f.root, dir, "start.json"), "utf8")).includes("ctx_stage1"));
+  assert.ok(!f.calls.some(c => c.args[1] === "send"));
+});
+
+test("receipt identity changes fail visibly, retaining original exact identities", async t => {
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") { const r = receipt(); r.result.dispatch.id = "ctx_foreign"; return r; }
+  });
+  await f.adapter.start(request);
+  const record = await f.adapter.reconcile(request.requestId);
+  assert.equal(record.identity.dispatchId, "ctx_stage1"); assert.equal(record.state.liveness, "unknown");
+  assert.match(record.diagnostic, /foreign Dispatch/);
+  assert.equal(record.evidence.status.value.result.dispatch.id, "ctx_foreign");
+});
+
+test("UTF-8 evidence limits are byte-bounded and explicitly incomplete", () => {
+  const result = boundEvidence({ text: "🐋".repeat(10_000) }, 1001);
+  assert.ok(Buffer.byteLength(result.text) <= 1001);
+  assert.ok(!result.text.includes("�")); assert.equal(result.incomplete, true);
+});
+
+test("real CLI process boundary keeps nonzero native JSON receipts, pins local host and sends spec via stdin", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pi-native-cli-boundary-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const command = path.join(dir, "orca-fixture"), log = path.join(dir, "calls.jsonl");
+  await copyFile(path.join(import.meta.dirname, "fixtures", "orca-cli.mjs"), command); await chmod(command, 0o700);
+  const cli = orcaCLI({ ...process.env, ORCA_CLI_COMMAND: command, ORCA_TEST_LOG: log }, dir);
+  const result = await cli(["orchestration", "worker-start", "--agent", "pi", "--spec-file", "-"], "one assignment");
+  assert.equal(result.result.state, "stop_unknown");
+  const call = JSON.parse((await readFile(log, "utf8")).trim());
+  assert.equal(call.input, "one assignment");
+  assert.deepEqual(call.args.slice(-3), ["--environment", "local", "--json"]);
+  assert.ok(!call.args.includes("--full"), "start uses the observed public concise receipt");
+  await cli(["worktree", "show", "--worktree", "identity:ticket"]);
+  const workspaceCall = JSON.parse((await readFile(log, "utf8")).trim().split("\n")[1]);
+  assert.ok(!workspaceCall.args.includes("--full"), "worktree show does not support --full");
+});

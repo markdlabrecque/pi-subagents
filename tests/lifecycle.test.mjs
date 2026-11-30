@@ -31,12 +31,15 @@ const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
 } });
 const testAgentDir = await mkdtemp(path.join(os.tmpdir(), "pi-test-agent-runtime-"));
 const inheritedAgentDir = process.env.PI_CODING_AGENT_DIR;
+const originalStateHome = process.env.XDG_STATE_HOME;
+process.env.XDG_STATE_HOME = path.join(testAgentDir, "state");
 process.env.PI_CODING_AGENT_DIR = testAgentDir;
 const subagentModule = await jiti.import(path.join(root, "index.ts"));
 // Keep dispatch-time config reads isolated from the user's real agent directory too.
 test.after(async () => {
   if (inheritedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = inheritedAgentDir;
+  if (originalStateHome === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = originalStateHome;
   await rm(testAgentDir, { recursive: true, force: true });
 });
 
@@ -121,7 +124,7 @@ for (const allowed of ["read,grep,find,ls", "read", "none"]) {
     }
   });
 }
-test("interactive Orca children exclude delegation tools even on resumed sessions", async t => {
+test("legacy interactive children exclude delegation tools even on resumed sessions", async t => {
   const f = await hookFixture(t, undefined, true);
   for (const tool of ["subagent", "herdr_layout", "herdr_agent", "herdr_pane"]) assert.equal((await f.call(tool, {}, tool))?.block, true);
   assert.notEqual((await f.call("read", {}, "read"))?.block, true);
@@ -1116,8 +1119,8 @@ test("dispatch uses the configured model, rereads config and honors overrides wi
   await f.configure(JSON.stringify({ executionModel: "herdr" }));
   await run({ transport: "herdr-tab" }, "herdr");
   assert.match(f.warnings.at(-1).text, /transport herdr-tab.*deprecated/);
-  await run({ transport: "orca" }, "headless");
-  assert.match(f.warnings.at(-1).text, /Orca requires.*using headless/);
+  await assert.rejects(f.execute({ transport: "orca", task: "must not fall back" }), /Explicit Orca.*no fallback/);
+  assert.equal((await f.calls()).length, calls, "failed explicit Orca selection never starts a headless replacement");
   await f.configure(JSON.stringify({ executionModel: "invalid" }));
   const before = f.warnings.length;
   const parallel = await f.execute({ transport: undefined, tasks: [{ task: "one", cwd: f.cwd }, { task: "two", cwd: f.cwd }] });
@@ -1442,177 +1445,8 @@ test("workflow finalization failure closes its Herdr tab and preserves the error
   assert.equal(f.events.filter(e => e.name === "subagents:metrics-end/v1").length, 1);
 });
 
-const orcaTransport = await jiti.import(path.join(root, "orca-transport.ts"));
+const orcaTransport = await jiti.import(path.join(root, "legacy-orca-recovery.ts"));
 const { createLaunchPermit, claimLaunchPermit, revokeLaunchPermit, LAUNCH_PROTOCOL } = await import("../orca-launch.mjs");
-
-test("Orca executable selection never falls through and never starts the Linux screen reader", () => {
-  const { orcaExecutable, ownedOrcaTerminal } = orcaTransport;
-  assert.equal(orcaExecutable({}, "linux"), "orca-ide");
-  assert.equal(orcaExecutable({ ORCA_DEV_REPO_ROOT: "/dev" }, "linux"), "orca-dev");
-  assert.equal(orcaExecutable({ ORCA_CLI_COMMAND: "/selected/broken", ORCA_DEV_REPO_ROOT: "/dev" }, "linux"), "/selected/broken");
-  const receipt = { _meta: { runtimeId: "runtime" }, result: { terminal: { handle: "term_owned", incarnationId: "incarnation", executionHostId: "local", worktreeId: "work" } } };
-  assert.deepEqual(ownedOrcaTerminal(receipt, "runtime", "work"), { handle: "term_owned" });
-  for (const [runtime, work] of [["changed", "work"], ["runtime", "other"]]) assert.throws(() => ownedOrcaTerminal(receipt, runtime, work), /foreign/);
-  delete receipt.result.terminal.incarnationId;
-  assert.deepEqual(ownedOrcaTerminal(receipt, "runtime", "work"), { handle: "term_owned" });
-});
-
-async function orcaFixture(t, scenario = "normal") {
-  const f = await herdrFixture(t, { headless: true, withUI: true });
-  const cli = path.join(f.cwd, "orca-cli");
-  const log = path.join(f.cwd, "orca-calls");
-  await copyFile(path.join(root, "tests", "fixtures", "orca-cli.mjs"), cli);
-  await chmod(cli, 0o700);
-  const values = { ORCA_CLI_COMMAND: cli, ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "caller-chat", ORCA_TEST_LOG: log, ORCA_TEST_CASE: scenario };
-  const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
-  Object.assign(process.env, values);
-  t.after(() => { for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
-  return { ...f, log, execute: (params, ...args) => f.execute({ transport: "orca", ...params }, ...args),
-    cliCalls: async () => (await readFile(log, "utf8")).trim().split("\n").map(JSON.parse) };
-}
-
-test("Orca structured callers launch unfocused interactive workers with bridge-only results and resume flags", async t => {
-  const f = await orcaFixture(t);
-  const workflow = { lifecycle: "workflow", workflowId: `orca-resume-${process.pid}`, agentId: "role", task: "review", model: "stub/model", readOnly: true, maxTokens: 200 };
-  for (let i = 0; i < 2; i++) {
-    const result = await f.execute(workflow);
-    assert.equal(result.details.results[0].status, "done", result.content[0].text);
-    assert.equal(result.details.results[0].output, "stub result");
-    assert.equal(result.details.results[0].usage.output, 3);
-  }
-  const calls = await f.calls();
-  assert.equal(calls.length, 2);
-  for (const call of calls) {
-    assert.ok(!call.args.includes("--mode")); assert.ok(!call.args.includes("-p"));
-    assert.ok(call.args.includes(path.join(root, "herdr-bridge.ts")));
-    assert.ok(call.args.includes(path.join(root, "child-guard.ts")));
-    assert.ok(call.args.includes(path.join(root, "max-tokens-override.ts")));
-    assert.equal(call.readOnly, "read,grep,find,ls"); assert.equal(call.maxTokens, "100");
-  }
-  assert.ok(calls[1].args.includes("--session"));
-  const cli = await f.cliCalls();
-  const creates = cli.filter(args => args[1] === "create"), closes = cli.filter(args => args[1] === "close");
-  assert.equal(creates.length, 2); assert.equal(closes.length, 2);
-  for (const args of creates) {
-    assert.ok(!args.includes("--focus")); assert.ok(args.includes("identity:caller"));
-    const command = args[args.indexOf("--command") + 1];
-    assert.doesNotMatch(command, /Task:|review|PI_SUBAGENT|MAX_TOKENS/);
-  }
-  assert.ok(!cli.some(args => args[1] === "send" || args[1] === "list"));
-  await f.execute({ action: "closeWorkflow", workflowId: workflow.workflowId });
-});
-
-test("Orca cancel stops a background worker before delivering its result", async t => {
-  const f = await orcaFixture(t);
-  const started = await f.execute({ task: "hold", background: true });
-  await f.workerReady;
-  await f.execute({ action: "cancel", jobId: started.details.jobId });
-  await f.delivered;
-  assert.match(f.messages[0].message.content, /aborted|cancelled/i);
-  const closes = (await f.cliCalls()).filter(args => args[1] === "close");
-  assert.deepEqual(closes.map(args => args[args.indexOf("--terminal") + 1]), ["term_1"]);
-});
-
-for (const action of ["closeAgent", "closeWorkflow"]) {
-  test(`Orca ${action} waits for observed process exit and closes only its owned handle`, async t => {
-    const f = await orcaFixture(t);
-    const workflow = { lifecycle: "workflow", workflowId: `orca-${action}-${process.pid}`, agentId: "role" };
-    const pending = f.execute({ ...workflow, task: "hold" });
-    await f.workerReady;
-    const recordPath = path.join(testAgentDir, "runtime", "subagent-workflows", workflow.workflowId, "workflow.json");
-    const record = JSON.parse(await readFile(recordPath, "utf8"));
-    const proof = record.agents.role.orcaRecovery;
-    assert.ok(proof?.dir, "recovery is durable before Pi can begin");
-    const result = await f.execute({ ...workflow, action });
-    const worker = await pending;
-    assert.equal(worker.details.results[0].status, "aborted");
-    const closes = (await f.cliCalls()).filter(args => args[1] === "close");
-    assert.deepEqual(closes.map(args => args[args.indexOf("--terminal") + 1]), ["term_1"]);
-    assert.doesNotMatch(result.content[0].text, /unconfirmed/);
-    if (action !== "closeWorkflow") await f.execute({ action: "closeWorkflow", workflowId: workflow.workflowId });
-  });
-}
-
-test("Orca preflight failures fall back once, but allocation uncertainty never retries headlessly", async t => {
-  const f = await orcaFixture(t, "unavailable");
-  assert.equal((await f.execute({ task: "fallback" })).details.results[0].status, "done");
-  assert.equal((await f.calls()).length, 1);
-  assert.match(f.warnings[0].text, /Orca unavailable before launch[\s\S]*using headless/);
-  process.env.ORCA_TEST_CASE = "lost-receipt";
-  const result = await f.execute({ task: "must not retry" });
-  assert.equal(result.details.results[0].status, "failed");
-  assert.match(result.content[0].text, /allocation response lost/);
-  assert.equal((await f.calls()).length, 1, "no child start without an authenticated allocation receipt");
-  assert.equal((await f.cliCalls()).filter(args => args[1] === "create").length, 1);
-  assert.match(result.details.results[0].cleanupWarning, /no terminal IDs were guessed/);
-});
-
-test("Orca refuses a successful process exit without Pi settlement proof", async t => {
-  const f = await orcaFixture(t);
-  const result = await f.execute({ task: "no settlement" });
-  assert.equal(result.details.results[0].status, "failed");
-  assert.equal(result.details.results[0].output, "stub result", "partial bridge output is retained, not inferred from the TUI");
-  assert.equal((await f.calls()).length, 1);
-  assert.equal((await f.cliCalls()).filter(args => args[1] === "close").length, 1);
-});
-
-test("Orca recovery persistence failure prevents any terminal allocation", async () => {
-  const calls = [];
-  const dispatch = new orcaTransport.OrcaDispatch(async args => {
-    calls.push(args);
-    assert.deepEqual(args, ["worktree", "current"]);
-    return { _meta: { runtimeId: "runtime" }, result: { worktree: { hostId: "local", id: "work", identity: { key: "caller" } } } };
-  });
-  await dispatch.prepare();
-  let proof;
-  try {
-    await assert.rejects(dispatch.run({ command: process.execPath, args: [], env: {}, cwd: os.tmpdir() }, new AbortController().signal,
-      { stdout() {}, stderr() {} }, async saved => { proof = saved; throw Error("registry not writable"); }), /registry not writable/);
-    assert.equal(calls.length, 1);
-    assert.equal(dispatch.terminationUnconfirmed, false);
-    assert.equal(await orcaTransport.orcaWorkerStopped(proof), true);
-    if (proof.localBoot) {
-      assert.equal(await orcaTransport.orcaWorkerStopped({ dir: "/missing-orca-proof", name: "worker", localBoot: proof.localBoot }), false);
-      assert.equal(await orcaTransport.orcaWorkerStopped({ dir: "/missing-orca-proof", name: "worker", localBoot: { ...proof.localBoot, boot: "previous-boot" } }), true);
-      assert.equal(await orcaTransport.orcaWorkerStopped({ dir: "/missing-orca-proof", name: "worker", localBoot: { machine: "foreign-host", boot: "previous-boot" } }), false);
-    }
-  } finally { await dispatch.cleanup(); }
-});
-
-test("Orca socket lease loss stops the child and records observed exit without terminal APIs", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "pi-orca-lease-"));
-  const channel = path.join(dir, "lease.sock");
-  createLaunchPermit(dir);
-  const server = createServer();
-  server.listen(channel); await once(server, "listening");
-  const connection = once(server, "connection");
-  const runner = spawn(process.execPath, [path.join(root, "orca-worker.mjs"), channel], {
-    env: { ...process.env, ORCA_TERMINAL_HANDLE: "term_owned" }, stdio: ["ignore", "pipe", "pipe"],
-  });
-  const done = once(runner, "close");
-  t.after(async () => { runner.kill("SIGTERM"); await done; await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true }); });
-  runner.stderr.resume();
-  const [peer] = await connection;
-  peer.on("error", () => {});
-  const reader = createInterface({ input: peer });
-  const [raw] = await once(reader, "line");
-  assert.equal(JSON.parse(raw).handle, "term_owned");
-  const ready = once(runner.stdout, "data");
-  peer.write(JSON.stringify({ type: "start", command: process.execPath,
-    args: ["-e", "console.log('started'); setInterval(() => {}, 1000)"], cwd: dir, env: {}, stoppedPath: path.join(dir, "stopped") }) + "\n");
-  await ready;
-  peer.destroy();
-  await done;
-  assert.equal(await orcaTransport.orcaWorkerStopped({ dir, name: "worker" }), true);
-});
-
-test("Orca cleanup refuses a stale runtime without relisting a replacement handle", async t => {
-  const f = await orcaFixture(t, "changed-runtime");
-  const result = await f.execute({ task: "normal" });
-  assert.equal(result.details.results[0].status, "done");
-  assert.match(result.details.results[0].cleanupWarning, /runtime changed/);
-  assert.ok(!(await f.cliCalls()).some(args => args[1] === "close" || args[1] === "list"));
-});
 
 test("persisted Orca recovery ignores bridge claims and stale IDs until the runner proves exit", async t => {
   const f = await herdrFixture(t, { headless: true });
@@ -1672,26 +1506,6 @@ test("Orca permit revocation survives interruption before writing stopped; missi
   assert.equal(claimLaunchPermit(dir), false);
 });
 
-test("Orca late runner refuses a queued start frame after recovery revoked authorization", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "orca-late-"));
-  const channel = path.join(dir, "lease.sock"), spawned = path.join(dir, "unexpected-child");
-  createLaunchPermit(dir);
-  const server = createServer();
-  server.listen(channel); await once(server, "listening");
-  const connection = once(server, "connection");
-  const runner = spawn(process.execPath, [path.join(root, "orca-worker.mjs"), channel], { stdio: "ignore" });
-  const done = once(runner, "close");
-  t.after(async () => { runner.kill(); await done; await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true }); });
-  const [peer] = await connection;
-  peer.on("error", () => {});
-  const reader = createInterface({ input: peer });
-  await once(reader, "line");
-  assert.equal(await orcaTransport.orcaWorkerStopped({ dir, name: "worker", launchProtocol: LAUNCH_PROTOCOL }), true);
-  peer.write(JSON.stringify({ type: "start", command: process.execPath, args: ["-e", `require('fs').writeFileSync(${JSON.stringify(spawned)}, 'bad')`], cwd: dir, env: {} }) + "\n");
-  await done;
-  assert.equal(existsSync(spawned), false);
-});
-
 test("workflow transcript discovery rejects out-of-scope, malformed and wrong-schema files", async t => {
   const { recoverWorkflowSession } = await jiti.import(path.join(root, "workflow-session.ts"));
   const { symlink } = await import("node:fs/promises");
@@ -1718,7 +1532,7 @@ test("workflow transcript discovery rejects out-of-scope, malformed and wrong-sc
 });
 
 test("first-dispatch crash recovers the real conversation after stop proof and extension reload", async t => {
-  const f = await orcaFixture(t);
+  const f = await herdrFixture(t, { headless: true });
   const workflow = { lifecycle: "workflow", workflowId: `orca-first-crash-${process.pid}`, agentId: "role" };
   await f.execute({ ...workflow, task: "original conversation" });
   const recordPath = path.join(testAgentDir, "runtime", "subagent-workflows", workflow.workflowId, "workflow.json");
@@ -1748,34 +1562,134 @@ test("first-dispatch crash recovers the real conversation after stop proof and e
   await execute({ action: "closeWorkflow" });
 });
 
-test("closeWorkflow reconciles late Orca stop proof after final metadata writes fail", { timeout: 15000 }, async t => {
-  const f = await orcaFixture(t);
-  const workflow = { lifecycle: "workflow", workflowId: `orca-late-proof-${process.pid}`, agentId: "role" };
-  const pending = f.execute({ ...workflow, task: "lose runner on signal" });
-  await f.workerReady;
-  const recordPath = path.join(testAgentDir, "runtime", "subagent-workflows", workflow.workflowId, "workflow.json");
-  const record = JSON.parse(await readFile(recordPath, "utf8"));
-  const block = `${recordPath}.${process.pid}.tmp`;
-  await mkdir(block);
-  t.after(() => rm(block, { recursive: true, force: true }));
-  process.kill((await f.calls())[0].pid, "SIGUSR1");
-  await assert.rejects(pending, { code: "EISDIR" });
-  await assert.rejects(f.execute({ ...workflow, action: "closeWorkflow" }), /Orca stop unconfirmed/);
-  await rm(block, { recursive: true });
-  await writeFile(path.join(record.agents.role.orcaRecovery.dir, "stopped"), "");
-  const closed = await f.execute({ ...workflow, action: "closeWorkflow" });
-  assert.match(closed.content[0].text, /Closed workflow/);
-  assert.equal(existsSync(recordPath), false);
+
+test("Orca environment alone leaves headless/Herdr restrictions, retention and native side effects unchanged", async t => {
+  const f = await herdrFixture(t, { headless: true });
+  const env = { ORCA_TERMINAL_HANDLE: "structworker_caller", ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "caller", ORCA_CLI_COMMAND: "/no-orca-command-may-run" };
+  const prior = Object.fromEntries(Object.keys(env).map(k => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  t.after(() => { for (const [k, v] of Object.entries(prior)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+  const nativeRoot = path.join(testAgentDir, "state", "pi-subagents", "orca");
+  const before = await readdir(nativeRoot).catch(() => []);
+  const result = await f.execute({ task: "normal restricted child", transport: undefined, readOnly: true });
+  assert.equal(result.details.results[0].status, "done");
+  const [call] = await f.calls();
+  assert.equal(call.readOnly, "read,grep,find,ls");
+  assert.ok(call.args.includes(path.join(root, "child-guard.ts")));
+  assert.equal(existsSync(result.details.results[0].sessionDir), false, "successful headless retention is unchanged");
+  await f.hooks.get("before_agent_start")?.({}, { cwd: f.cwd, hasUI: false });
+  assert.deepEqual(await readdir(nativeRoot).catch(() => []), before, "no native ledger is created without opt-in");
+  assert.deepEqual(f.requests, []);
 });
 
-test("Orca exact-handle close refuses staleness atomically and never closes a replacement", async t => {
-  const f = await orcaFixture(t, "stale-handle");
-  const result = await f.execute({ task: "normal" });
-  assert.equal(result.details.results[0].status, "done");
-  assert.match(result.details.results[0].cleanupWarning, /terminal_handle_stale/);
-  const calls = await f.cliCalls();
-  assert.deepEqual(calls.filter(args => args[1] === "close").map(args => args[args.indexOf("--terminal") + 1]), ["term_1"]);
-  assert.equal(calls.some(args => args[1] === "list"), false);
+async function nativeToolFixture(t, outcome = "in_progress") {
+  const f = await herdrFixture(t, { headless: true });
+  const command = path.join(f.cwd, "native-orca"), log = path.join(f.cwd, "native-calls");
+  await copyFile(path.join(root, "tests", "fixtures", "orca-cli.mjs"), command);
+  await chmod(command, 0o700);
+  const reply = { id: "request-tool", ok: true, result: {
+    dispatch: { id: "ctx_tool", taskId: "task_tool", runId: "run_tool", assigneeHandle: "structworker_tool" },
+    worker: { dispatchId: "ctx_tool", worktreeId: "repo::/ticket", agentTerminalHandle: "structworker_tool" },
+    worktree: { id: "repo::/ticket", hostId: "local", identity: { key: "ticket-instance" } },
+    projection: { outcome, host: { id: "local" }, workspace: { id: "repo::/ticket" }, liveness: { verdict: "live" }, resource: { state: "owned", releaseState: "retained" } },
+    transcript: { messages: [], limited: true }, tasks: [],
+  } };
+  const env = { ORCA_CLI_COMMAND: command, ORCA_TERMINAL_HANDLE: "structworker_original", ORCA_TEST_LOG: log, ORCA_TEST_REPLY: JSON.stringify(reply), ORCA_TEST_EXIT: "0" };
+  const prior = Object.fromEntries(Object.keys(env).map(k => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  t.after(() => { for (const [k, v] of Object.entries(prior)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+  const requestId = `native-tool-${cryptoId()}`;
+  const params = { transport: "orca", cwd: undefined, requestId, task: "Native assignment", lifecycle: "workflow", workflowId: requestId, agentId: "stage", orca: { worktree: "new-child", repo: "id:repo", baseBranch: "develop" } };
+  return { ...f, params, nativeCalls: async () => (await readFile(log, "utf8")).trim().split("\n").map(JSON.parse) };
+}
+function cryptoId() { return `${process.pid}-${Math.random().toString(36).slice(2)}`; }
+
+test("selected Orca tool routes directly to native adapter with generic session settings and returns tracked results", async t => {
+  const f = await nativeToolFixture(t);
+  const result = await f.execute(f.params);
+  assert.equal(result.details.mode, "orca");
+  const [record] = result.details.requests;
+  assert.equal(record.identity.dispatchId, "ctx_tool");
+  assert.equal(record.identity.workspaceSelector, "identity:ticket-instance");
+  assert.equal(record.state.assignment, "in_progress");
+  const calls = await f.nativeCalls();
+  const [start] = calls;
+  assert.equal(start.input, f.params.task);
+  assert.ok(start.args.includes("--agent") && start.args.includes("pi"));
+  for (const flag of ["--terminal", "--extension", "--exclude-tools", "--tools", "--no-extensions", "--no-mcp", "--session-dir", "--focus"])
+    assert.ok(!start.args.includes(flag), flag);
+  assert.deepEqual(await f.calls(), [], "never spawns the local Pi fixture");
+  await f.execute(f.params);
+  assert.equal((await f.nativeCalls()).filter(c => c.args[1] === "worker-start").length, 1);
+  const status = await f.execute({ transport: "orca", cwd: undefined, action: "result", requestId: f.params.requestId });
+  assert.equal(status.details.requests[0].state.resultAvailability, "available");
+});
+
+test("abort during native submission relays guarded stop after durable exact receipt, not a raw signal", async t => {
+  const f = await nativeToolFixture(t);
+  const controller = new AbortController();
+  const pending = f.execute(f.params, controller.signal);
+  controller.abort();
+  const result = await pending;
+  const calls = await f.nativeCalls();
+  assert.equal(calls.filter(c => c.args[1] === "worker-start").length, 1);
+  assert.equal(calls.filter(c => c.args[1] === "worker-stop").length, 1);
+  assert.equal(result.details.requests[0].evidence.cancellation.value.state, "requested");
+  assert.equal(result.details.requests[0].state.assignment, "in_progress", "stop receipt is not completion proof");
+});
+
+test("unavailable selected native executable remains an explicit unknown attempt, never headless fallback", async t => {
+  const f = await nativeToolFixture(t);
+  process.env.ORCA_CLI_COMMAND = path.join(f.cwd, "missing-native-cli");
+  const result = await f.execute(f.params);
+  assert.equal(result.details.requests[0].submission, "unknown");
+  assert.match(result.details.requests[0].diagnostic, /ENOENT/);
+  assert.deepEqual(await f.calls(), []);
+  const replay = await f.execute(f.params);
+  assert.equal(replay.details.requests[0].submission, "unknown");
+});
+
+test("settled native close preserves retained release receipt and does not claim checkout cleanup", async t => {
+  const f = await nativeToolFixture(t, "succeeded");
+  await f.execute(f.params);
+  const result = await f.execute({ transport: "orca", cwd: undefined, action: "closeAgent", requestId: f.params.requestId });
+  assert.equal(result.details.requests[0].state.assignment, "succeeded");
+  assert.equal(result.details.requests[0].state.release, "retained");
+  const calls = await f.nativeCalls();
+  assert.equal(calls.filter(c => c.args[1] === "worker-release").length, 1);
+  assert.equal(calls.filter(c => c.args[1] === "worker-stop").length, 0);
+  assert.ok(!calls.some(c => c.args[0] === "terminal" || c.args[1] === "rm"));
+});
+
+test("native Orca explicitly rejects unsupported restrictions and automatic chain/batch sequencing", async t => {
+  const f = await nativeToolFixture(t);
+  for (const controls of [{ readOnly: true }, { maxTokens: 100 }, { workflowMaxTokens: 100 }, { agent: "reviewer" }, { agentScope: "project" }])
+    await assert.rejects(f.execute({ ...f.params, ...controls }), /generic permissive.*unsupported/);
+  for (const mode of ["tasks", "chain"]) await assert.rejects(f.execute({ ...f.params, [mode]: [{ task: "work", cwd: f.cwd }] }), /one tracked assignment/);
+  assert.deepEqual(await f.calls(), []);
+});
+
+for (const action of ["cancel", "closeAgent", "closeWorkflow"]) {
+  test(`native ${action} relays exact stop and retains unknown/active custody without raw cleanup`, async t => {
+    const f = await nativeToolFixture(t);
+    await f.execute(f.params);
+    const result = await f.execute({ transport: "orca", cwd: undefined, requestId: f.params.requestId, workflowId: f.params.workflowId, agentId: "stage", action });
+    assert.equal(result.details.requests[0].state.release, "retained");
+    const calls = await f.nativeCalls();
+    assert.equal(calls.filter(c => c.args[1] === "worker-stop").length, 1);
+    assert.equal(calls.filter(c => c.args[1] === "worker-release").length, 0, "unsettled/unknown stop does not auto-release");
+    assert.ok(!calls.some(c => c.args[0] === "terminal" || c.args[1] === "rm"));
+  });
+}
+
+test("configured Orca restart reconciles native state without launching or progressing a stage", async t => {
+  const f = await nativeToolFixture(t);
+  await f.execute(f.params);
+  await f.configure(JSON.stringify({ executionModel: "orca" }));
+  const reloaded = loadWithFakePi({ profiles: false });
+  await reloaded.handlers.get("session_start")({}, { cwd: f.cwd, hasUI: false });
+  assert.equal((await f.nativeCalls()).filter(c => c.args[1] === "worker-start").length, 1);
+  assert.ok((await f.nativeCalls()).some(c => c.args[1] === "worker-show"));
 });
 
 test("extensions load in Pi", { skip: spawnSync("sh", ["-lc", "command -v pi"]).status !== 0 }, () => {
