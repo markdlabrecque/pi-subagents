@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { link, mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { link, lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 
 /** Only CLI subprocesses are owned here. Orca owns every agent/runtime resource. */
@@ -123,10 +123,16 @@ export class OrcaAdapter {
   constructor(root: string, cli: OrcaCLI) { this.root = root; this.cli = cli; }
   private directory(id: string) { return join(this.root, hash(id)); }
   private queues = new Map<string, Promise<unknown>>();
-  private async json(id: string, name: string): Promise<any> {
-    try { return JSON.parse(await readFile(join(this.directory(id), name), "utf8")); }
-    catch (error: any) { if (error.code === "ENOENT") return undefined; throw error; }
+  private recoveryFile(name: string) { return name === "deleted.json" || /^recovery-[a-f0-9]{64}\.json$/.test(name); }
+  private async jsonIn(dir: string, name: string): Promise<any> {
+    // Read old flat ledgers, but never publish ordinary evidence there again.
+    const paths = this.recoveryFile(name) ? [join(dir, name)] : [join(dir, "evidence", name), join(dir, name)];
+    for (const path of paths) {
+      try { return JSON.parse(await readFile(path, "utf8")); }
+      catch (error: any) { if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error; }
+    }
   }
+  private async json(id: string, name: string): Promise<any> { return this.jsonIn(this.directory(id), name); }
   private async reservation(id: string, name: string): Promise<any> {
     try {
       const value = await this.json(id, name);
@@ -137,20 +143,31 @@ export class OrcaAdapter {
     return { state: "unknown", receipt: boundEvidence({ diagnostic: `Incomplete ${name}; side effect remains reserved` }, 4096, true) };
   }
   private async write(id: string, name: string, value: unknown, exclusive = false) {
-    const dir = this.directory(id), target = join(dir, name);
-    const recovery = /^recovery-[a-f0-9]{64}\.json$/.test(name);
-    if (name !== "deleted.json" && !recovery && await this.json(id, "deleted.json")) throw new Error("Evidence deleted; durable handoff blocked");
+    const dir = this.directory(id), recovery = this.recoveryFile(name);
+    if (!recovery && await this.json(id, "deleted.json")) throw new Error("Evidence deleted; durable handoff blocked");
+    if (!recovery) {
+      // A completed deletion replaces this directory with a permanent empty file.
+      // Neither a delayed mkdir/open nor rename/link can cross that filesystem fence.
+      try { await mkdir(join(dir, "evidence"), { mode: 0o700 }); }
+      catch (error: any) { if (error.code !== "EEXIST") throw error; }
+      // Flat-layout reservations still suppress effects during lazy layout adoption.
+      if (exclusive) {
+        try { await lstat(join(dir, name)); throw Object.assign(Error("Existing legacy reservation"), { code: "EEXIST" }); }
+        catch (error: any) { if (error.code !== "ENOENT") throw error; }
+      }
+    }
+    const target = join(dir, ...(recovery ? [] : ["evidence"]), name);
     const temp = `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.next`;
     const file = await open(temp, "wx", 0o600);
     try { await file.writeFile(JSON.stringify(value)); await file.sync(); } finally { await file.close(); }
     // Publish only complete JSON, with atomic no-replace admission for reservations.
     try { if (exclusive) await link(temp, target); else await rename(temp, target); }
     finally { if (exclusive) await unlink(temp); }
-    if (name !== "deleted.json" && !recovery && await this.json(id, "deleted.json")) {
+    if (!recovery && await this.json(id, "deleted.json")) {
       await unlink(target).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
       throw new Error("Evidence deleted concurrently; durable handoff blocked");
     }
-    for (const path of [dir, this.root]) {
+    for (const path of new Set([dirname(target), dir, this.root])) {
       const directory = await open(path, "r"); try { await directory.sync(); } finally { await directory.close(); }
     }
   }
@@ -233,10 +250,7 @@ export class OrcaAdapter {
   }
   private async jsonByDirectory(name: string): Promise<OrcaRequest> {
     const dir = join(this.root, name);
-    const record = JSON.parse(await readFile(join(dir, "deleted.json"), "utf8").catch((error: any) => {
-      if (error.code !== "ENOENT") throw error;
-      return readFile(join(dir, "record.json"), "utf8");
-    }));
+    const record = await this.jsonIn(dir, "deleted.json") ?? await this.jsonIn(dir, "record.json");
     return this.get(record.requestId);
   }
   private async locked<T>(id: string, action: () => Promise<T>): Promise<T> {
@@ -467,9 +481,24 @@ export class OrcaAdapter {
         identity: record.identity, state: record.state, submission: record.submission, notification: record.notification,
         createdAt: record.createdAt, updatedAt: record.updatedAt, deleted: true };
       await this.save(tombstone, "deleted.json");
-      for (const name of await readdir(this.directory(id))) if (name !== "deleted.json" && !name.startsWith("recovery-"))
-        await unlink(join(this.directory(id), name)).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
-      return tombstone;
+      const dir = this.directory(id), evidence = join(dir, "evidence");
+      try {
+        for (const name of await readdir(evidence)) await rm(join(evidence, name), { recursive: true, force: true });
+        // Directory-only removal must NEVER unlink an already published fence,
+        // including when two deletion calls overlap. ENOTEMPTY blocks completion.
+        await rmdir(evidence);
+      } catch (error: any) { if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error; }
+      let fence;
+      try { fence = await open(evidence, "wx", 0o600); }
+      catch (error: any) {
+        if (error.code !== "EEXIST" || !(await lstat(evidence)).isFile()) throw error;
+        fence = await open(evidence, "r");
+      }
+      try { await fence.sync(); } finally { await fence.close(); }
+      for (const name of await readdir(dir)) if (name !== "evidence" && name !== "deleted.json" && !name.startsWith("recovery-"))
+        await unlink(join(dir, name)).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
+      const directory = await open(dir, "r"); try { await directory.sync(); } finally { await directory.close(); }
+      return this.get(id);
     });
   }
 }

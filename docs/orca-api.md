@@ -171,8 +171,20 @@ not automatically resend, avoiding duplicate wakes. Missing stored origins remai
 pending/retrievable; another chat is never guessed. Native CLI custody failures remain
 visible and may require the actual coordinator's supported recovery decision.
 
-No automatic age pruning is used. `deleteEvidence` writes a durable minimal tombstone
-first, then explicitly removes extension evidence. The tombstone retains request ID,
+No automatic age pruning is used. Ordinary snapshots, captures, reservations and
+private temporary files are published inside a per-request `evidence/` directory.
+Old flat-layout evidence remains readable and its reservations still suppress
+native effects; new ordinary writes use the fenced directory, never the flat path.
+`deleteEvidence` writes a durable minimal tombstone first, removes the ordinary
+directory and replaces that path with a permanent empty regular file before
+returning success. Directory-only removal never unlinks an existing fence, even
+for overlapping deletions. Delayed publishers cannot create temporary files or
+rename/link results through that file, regardless of whether they survive to run
+a postcheck. A racing nonempty directory or filesystem error blocks deletion
+completion; the tombstone already hides evidence/blocks handoff, and a later
+explicit deletion can finish the local cleanup. The fence is never removed or
+recreated by ordinary writers. This is a filesystem publication boundary for this
+adapter, not a fence against old-version/external software writing arbitrary paths. The tombstone retains request ID,
 fingerprint and exact recovery identities/state, not task/output/origin. Minimal
 identity-only recovery fragments are retained alongside it: a late native start or
 stop/release receipt can add exact recovery IDs even if deletion raced the call,

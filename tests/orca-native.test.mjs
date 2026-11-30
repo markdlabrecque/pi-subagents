@@ -119,11 +119,92 @@ test("cross-instance deletion during launch keeps late exact identities without 
   assert.equal(saved.evidence, undefined); assert.equal(saved.origin, undefined);
   const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"));
   for (const name of await readdir(dir)) {
-    assert.ok(name === "deleted.json" || name.startsWith("recovery-"));
+    assert.ok(name === "deleted.json" || name === "evidence" || name.startsWith("recovery-"));
     const text = await readFile(path.join(dir, name), "utf8");
     assert.ok(!text.includes(request.task) && !text.includes(request.origin) && !text.includes('"evidence"'));
   }
   assert.equal((await other.start(request)).identity.dispatchId, "ctx_stage1");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+for (const boundary of ["before_temp_open", "after_temp_open", "before_rename", "after_rename"]) {
+  test(`completed deletion fences ordinary evidence at ${boundary} even without writer cleanup`, async t => {
+    const f = await fixture(t, args => args[1] === "worker-show" ? receipt("succeeded") : undefined);
+    await f.adapter.start(request); await f.adapter.reconcile(request.requestId);
+    const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"));
+    const entered = deferred(), resume = deferred(), originalOpen = fs.open, originalRename = fs.rename;
+    const pause = async () => { entered.resolve(); await resume.promise; };
+    t.mock.method(fs, "open", async (file, ...args) => {
+      const statusTemp = String(file).includes("/status.json.") && String(file).endsWith(".next");
+      if (statusTemp && boundary === "before_temp_open") await pause();
+      const handle = await originalOpen(file, ...args);
+      if (statusTemp && boundary === "after_temp_open") await pause();
+      return handle;
+    });
+    t.mock.method(fs, "rename", async (source, target) => {
+      const status = String(target).endsWith("/status.json");
+      if (status && boundary === "before_rename") await pause();
+      const result = await originalRename(source, target);
+      if (status && boundary === "after_rename") { await pause(); throw Error("interrupted after publication; no postcheck cleanup"); }
+      return result;
+    });
+    syncBuiltinESMExports();
+    const pending = f.adapter.reconcile(request.requestId).then(value => ({ value }), error => ({ error }));
+    try {
+      await entered.promise;
+      await new OrcaAdapter(f.root, f.cli).deleteEvidence(request.requestId);
+      resume.resolve();
+      assert.ok((await pending).error, "delayed writer cannot publish after the completed deletion fence");
+      const files = await readdir(dir);
+      assert.ok(files.every(name => name === "deleted.json" || name === "evidence" || name.startsWith("recovery-")));
+      assert.equal((await fs.lstat(path.join(dir, "evidence"))).isFile(), true);
+      for (const name of files) {
+        const text = await readFile(path.join(dir, name), "utf8");
+        assert.ok(!text.includes(request.origin) && !text.includes(request.task) && !text.includes("partial output") && !text.includes("worker_report"));
+      }
+      const saved = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+      assert.equal(saved.deleted, true); assert.equal(saved.identity.dispatchId, "ctx_stage1"); assert.equal(saved.evidence, undefined);
+      await new OrcaAdapter(f.root, f.cli).start(request);
+      assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+    } finally { resume.resolve(); await pending; t.mock.restoreAll(); syncBuiltinESMExports(); }
+  });
+}
+
+test("overlapping deletion never removes a completed evidence publication fence", async t => {
+  const f = await fixture(t); await f.adapter.start(request);
+  const entered = deferred(), resume = deferred(), original = fs.rmdir;
+  let first = true;
+  t.mock.method(fs, "rmdir", async (...args) => {
+    if (first) { first = false; entered.resolve(); await resume.promise; }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  const deleting = f.adapter.deleteEvidence(request.requestId);
+  try {
+    await entered.promise;
+    await new OrcaAdapter(f.root, f.cli).deleteEvidence(request.requestId);
+    const [dir] = await readdir(f.root), fence = path.join(f.root, dir, "evidence"), before = await fs.lstat(fence);
+    resume.resolve(); await deleting;
+    assert.equal((await fs.lstat(fence)).ino, before.ino, "second deletion must not unlink the completed one-way barrier");
+    assert.equal((await new OrcaAdapter(f.root, f.cli).get(request.requestId)).deleted, true);
+  } finally { resume.resolve(); await deleting; t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test("flat existing ledgers remain readable and replay-safe while new snapshots adopt fenced evidence storage", async t => {
+  const f = await fixture(t); await f.adapter.start(request);
+  const [name] = await readdir(f.root), dir = path.join(f.root, name), evidence = path.join(dir, "evidence");
+  for (const file of await readdir(evidence)) await fs.rename(path.join(evidence, file), path.join(dir, file));
+  await fs.rmdir(evidence);
+  await writeFile(path.join(dir, "operation-stop.json"), "");
+  const restarted = new OrcaAdapter(f.root, f.cli);
+  assert.equal((await restarted.list())[0].identity.dispatchId, "ctx_stage1");
+  await restarted.start(request); await restarted.reconcile(request.requestId);
+  assert.equal((await restarted.control(request.requestId, "stop")).operations.stop.state, "unknown");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-stop").length, 0);
+  assert.ok((await readFile(path.join(evidence, "status.json"), "utf8")).includes("ctx_stage1"));
+  await restarted.deleteEvidence(request.requestId);
+  assert.equal((await fs.lstat(evidence)).isFile(), true);
+  assert.ok((await readdir(dir)).every(file => file === "evidence" || file === "deleted.json" || file.startsWith("recovery-")));
   assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
 });
 
@@ -479,7 +560,9 @@ test("explicit evidence deletion leaves minimal durable tombstone that prevents 
   const tombstone = await restarted.start(request);
   assert.equal(tombstone.deleted, true); assert.equal(tombstone.evidence, undefined); assert.equal(tombstone.origin, undefined);
   const [dir] = await readdir(f.root);
-  assert.ok((await readdir(path.join(f.root, dir))).every(name => name === "deleted.json" || /^recovery-[a-f0-9]{64}\.json$/.test(name)));
+  assert.ok((await readdir(path.join(f.root, dir))).every(name => name === "evidence" || name === "deleted.json" || /^recovery-[a-f0-9]{64}\.json$/.test(name)));
+  assert.equal((await fs.lstat(path.join(f.root, dir, "evidence"))).isFile(), true);
+  assert.equal(await readFile(path.join(f.root, dir, "evidence"), "utf8"), "");
   assert.equal(tombstone.identity.dispatchId, "ctx_stage1", "minimal recovery identities survive explicit evidence deletion");
   await assert.rejects(restarted.start({ ...request, task: "do more" }), /different parameters/);
   assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
@@ -502,10 +585,10 @@ test("missing notification origin and unknown delivery remain pending/retrievabl
   assert.equal((await new OrcaAdapter(f.root, f.cli).get(request.requestId)).notification, "unknown");
   await f.adapter.notify(request.requestId);
   assert.equal(f.calls.filter(c => c.args[1] === "send").length, 1);
-  const [dir] = await readdir(f.root), recordPath = path.join(f.root, dir, "record.json");
+  const [dir] = await readdir(f.root), recordPath = path.join(f.root, dir, "evidence", "record.json");
   const record = JSON.parse(await readFile(recordPath, "utf8")); delete record.origin;
   await writeFile(recordPath, JSON.stringify(record));
-  await rm(path.join(f.root, dir, "notification.json"));
+  await rm(path.join(f.root, dir, "evidence", "notification.json"));
   assert.equal((await f.adapter.notify(request.requestId)).notification, "pending");
   assert.equal(f.calls.filter(c => c.args[1] === "send").length, 1);
 });
@@ -517,9 +600,9 @@ test("evidence persistence failure preserves earlier record and blocks notificat
     if (args[1] === "worker-read") { await mkdir(failurePath); return { ok: true, result: { transcript: { messages: [], limited: false } } }; }
   });
   await f.adapter.start(request);
-  const [dir] = await readdir(f.root); failurePath = path.join(f.root, dir, "status.json");
+  const [dir] = await readdir(f.root); failurePath = path.join(f.root, dir, "evidence", "status.json");
   await assert.rejects(f.adapter.reconcile(request.requestId));
-  assert.ok((await readFile(path.join(f.root, dir, "start.json"), "utf8")).includes("ctx_stage1"));
+  assert.ok((await readFile(path.join(f.root, dir, "evidence", "start.json"), "utf8")).includes("ctx_stage1"));
   assert.ok(!f.calls.some(c => c.args[1] === "send"));
 });
 
