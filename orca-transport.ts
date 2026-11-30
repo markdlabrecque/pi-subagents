@@ -344,9 +344,16 @@ export class OrcaAdapter {
   private async retain(record: OrcaRequest) {
     const output = record.evidence?.output, report = record.evidence?.report;
     const legacyClip = output?.truncated && output.text && !record.observations?.output;
-    if (output && (this.usableOutput(record, output.value) || legacyClip))
+    const existing = async (kind: string, grades: number) => {
+      for (let grade = 0; grade < grades; grade++) if (await this.json(record.requestId, `capture-${kind}-${grade}.json`)) return true;
+      return false;
+    };
+    // Migrate snapshots only when no independent capture exists. Never promote
+    // an earlier in-progress capture merely because the latest outcome changed.
+    if (output && (this.usableOutput(record, output.value) || legacyClip) && !await existing("output", 3))
       await this.capture(record, "output", output, legacyClip ? 0 : terminalOutcome(record.state) ? (output.incomplete ? 1 : 2) : 0);
-    if (report && this.exactReport(record, report.value)) await this.capture(record, "report", report, report.incomplete ? 0 : 1);
+    if (report && this.exactReport(record, report.value) && !await existing("report", 2))
+      await this.capture(record, "report", report, report.incomplete ? 0 : 1);
   }
   async reconcile(id: string): Promise<OrcaRequest> {
     await this.honorCancellation(id);
@@ -366,6 +373,7 @@ export class OrcaAdapter {
         record.diagnostic = "Submission unresolved; inspect request receipt and recover an exact native Dispatch explicitly";
       }
       if (!record.identity.dispatchId) { await this.save(record, "status.json"); return record; }
+      const captures: { kind: "output" | "report"; evidence: Evidence; grade: number }[] = [];
       try {
         delete record.observations.error;
         const reply = await this.cli(["orchestration", "worker-show", "--dispatch", record.identity.dispatchId]);
@@ -378,7 +386,7 @@ export class OrcaAdapter {
         const captured = boundEvidence(output, 24 * 1024, !usable || !terminalOutcome(record.state) || !Array.isArray(output.result?.transcript?.messages) || Boolean(output.result?.transcript?.limited || output.result?.cursor || output.result?.warnings?.length));
         record.observations.output = captured;
         record.evidence.output ??= captured;
-        if (usable) await this.capture(record, "output", captured, terminalOutcome(record.state) ? (captured.incomplete ? 1 : 2) : 0);
+        if (usable) captures.push({ kind: "output", evidence: captured, grade: terminalOutcome(record.state) ? (captured.incomplete ? 1 : 2) : 0 });
         record.state.resultAvailability = usable ? "available" : "unavailable";
         // Native Task results are the accepted reports, not an idle screen or transcript ending.
         if (record.identity.runId && terminalOutcome(record.state)) {
@@ -389,7 +397,7 @@ export class OrcaAdapter {
           const report = boundEvidence(task ?? { available: false, diagnostic: "Exact Task result unavailable", receipt: tasks }, 16 * 1024, !exactReport);
           record.observations.report = report;
           record.evidence.report ??= report;
-          if (exactReport) await this.capture(record, "report", report, report.incomplete ? 0 : 1);
+          if (exactReport) captures.push({ kind: "report", evidence: report, grade: report.incomplete ? 0 : 1 });
         }
         delete record.diagnostic;
       } catch (error) {
@@ -397,6 +405,9 @@ export class OrcaAdapter {
         record.evidence.error = boundEvidence({ error: String(error) }, 4096, true);
         record.observations.error = record.evidence.error;
       }
+      // Persistence failures are not native-read errors: propagate them to block
+      // automatic handoff, retaining earlier captures and exact start identities.
+      for (const capture of captures) await this.capture(record, capture.kind, capture.evidence, capture.grade);
       await this.save(record, "status.json");
       return this.get(id);
     });

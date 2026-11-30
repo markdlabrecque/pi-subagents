@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -400,6 +402,45 @@ test("a stale cross-instance status writer cannot erase an independently capture
   const restarted = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
   assert.deepEqual(restarted.evidence.output, captured.evidence.output);
   assert.deepEqual(restarted.evidence.report, captured.evidence.report);
+});
+
+test("in-progress capture is not relabeled terminal after source loss and cannot block later terminal output", async t => {
+  let phase = 0;
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") return receipt(phase ? "succeeded" : "in_progress");
+    if (args[1] === "worker-read") return phase === 1 ? { ok: false, error: { code: "source_expired" } } :
+      { ok: true, result: { dispatchId: "ctx_stage1", transcript: { messages: [{ text: phase === 0 ? "early progress" : "terminal partial output" }], limited: true } } };
+  });
+  await f.adapter.start(request); await f.adapter.reconcile(request.requestId);
+  phase = 1; await f.adapter.reconcile(request.requestId);
+  phase = 2; const terminal = await new OrcaAdapter(f.root, f.cli).reconcile(request.requestId);
+  assert.equal(terminal.evidence.output.value.result.transcript.messages[0].text, "terminal partial output");
+  assert.equal(terminal.evidence.output.incomplete, true);
+});
+
+test("capture publication failure blocks handoff without losing prior exact start identity or output", async t => {
+  let terminal = false;
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") return receipt(terminal ? "succeeded" : "in_progress");
+    if (args[1] === "worker-read") return { ok: true, result: { dispatchId: "ctx_stage1", transcript: { messages: [{ text: terminal ? "terminal output" : "prior bounded progress" }], limited: false } } };
+  });
+  await f.adapter.start(request);
+  const prior = await f.adapter.reconcile(request.requestId); terminal = true;
+  const original = fs.link;
+  t.mock.method(fs, "link", async (source, target) => {
+    if (target.endsWith("capture-output-2.json")) throw Object.assign(Error("injected evidence publication failure"), { code: "EIO" });
+    return original(source, target);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(f.adapter.reconcile(request.requestId), /injected evidence publication failure/);
+    const saved = await f.adapter.get(request.requestId);
+    assert.equal(saved.identity.dispatchId, "ctx_stage1");
+    assert.equal(saved.state.assignment, "in_progress", "failed capture must not publish a new terminal handoff snapshot");
+    assert.ok(saved.evidence.start);
+    assert.deepEqual(saved.evidence.output, prior.evidence.output);
+    assert.equal(f.calls.filter(c => c.args[1] === "send").length, 0);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
 
 test("existing pre-capture valid snapshots survive the first unavailable refresh", async t => {
