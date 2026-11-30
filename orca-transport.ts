@@ -105,7 +105,7 @@ type ReceiptIdentity = Pick<NativeIdentity, "dispatchId" | "taskId" | "runId" | 
  * projection state. Missing/null aliases are not claims; no full shape is required.
  * Used for both status absorption and fresh/migrated report tuple attribution. */
 function checkReceiptIdentity(saved: NativeIdentity, r: any): void {
-  if (r.projection?.host?.id && r.projection.host.id !== saved.host) throw new Error("Foreign execution host in local Orca receipt");
+  if (r.projection?.host?.id != null && r.projection.host.id !== saved.host) throw new Error("Foreign execution host in local Orca receipt");
   const claims: [keyof ReceiptIdentity, any[]][] = [
     ["dispatchId", [r.dispatch?.id, r.dispatchId, r.worker?.dispatchId, r.projection?.dispatchId, r.projection?.id]],
     ["taskId", [r.dispatch?.taskId, r.dispatch?.task_id, r.task?.id, r.taskId, r.projection?.taskId]],
@@ -433,8 +433,9 @@ export class OrcaAdapter {
     catch (error: any) { if (error.code !== "EEXIST") throw error; }
   }
   private usableOutput(record: OrcaRequest, output: any) {
-    return output?.ok === true && output.result && typeof output.result === "object" && !Array.isArray(output.result) && output.result.available !== false &&
-      (!output.result.dispatchId || output.result.dispatchId === record.identity.dispatchId);
+    if (output?.ok !== true || !output.result || typeof output.result !== "object" || Array.isArray(output.result) || output.result.available === false) return false;
+    try { checkReceiptIdentity(record.identity, output.result); return true; }
+    catch { return false; }
   }
   private async retain(record: OrcaRequest) {
     const output = record.evidence?.output, report = record.evidence?.report;

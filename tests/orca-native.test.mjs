@@ -133,6 +133,7 @@ function statusWithClaim(identity, claim, value) {
   return reply;
 }
 
+const hostConflicts = ["foreign-host", "", " ", 0, false, [], {}].map(value => ["projection.host.id", value]);
 const tupleConflicts = [
   ["dispatch.id", "ctx_foreign"], ["worker.dispatchId", "ctx_foreign"],
   ["projection.dispatchId", "ctx_foreign"], ["projection.id", "ctx_foreign"], ["dispatchId", "ctx_foreign"],
@@ -141,7 +142,7 @@ const tupleConflicts = [
   ["dispatch.runId", "run_foreign"], ["projection.runId", "run_foreign"], ["runId", "run_foreign"], ["run.id", "run_foreign"],
   ["worker.agentTerminalHandle", "structworker_foreign"], ["dispatch.assigneeHandle", "structworker_foreign"], ["terminal", "structworker_foreign"],
 ];
-for (const [claim, value] of tupleConflicts) test(`fresh native attribution rejects conflicting ${claim} even with an intact launch tuple`, () => {
+for (const [claim, value] of [...tupleConflicts, ...hostConflicts]) test(`fresh native attribution rejects conflicting ${claim}=${JSON.stringify(value)} even with an intact launch tuple`, () => {
   const record = nativeReportRecord();
   record.evidence.status = boundEvidence(statusWithClaim(record.identity, claim, value));
   const before = structuredClone(record);
@@ -206,12 +207,14 @@ test(`foreign ${claim} cannot authorize stage 2 using a genuine retained report/
 const workspaceClaims = ["worker.worktreeId", "projection.workspace.id", "worktree.id", "workspace"];
 const workspaceIdentity = { dispatchId: "ctx_stage1", taskId: "task_stage1", runId: "run_ticket", sessionHandle: "structworker_stage1", workspaceId: "repo::/ticket" };
 
-for (const [claim, value] of [
+const identityConflicts = [
   ...tupleConflicts,
   ...workspaceClaims.map(claim => [claim, "repo::/other-ticket"]),
-  ["projection.host.id", "foreign-host"],
-]) {
-  test(`start mutation recovery rejects contradictory ${claim} before downstream lookup`, async t => {
+  ...hostConflicts,
+  ...["", " ", 0, false].map(value => ["dispatchId", value]),
+];
+for (const [claim, value] of identityConflicts) {
+  test(`start mutation recovery rejects contradictory ${claim}=${JSON.stringify(value)} before downstream lookup`, async t => {
     const raw = receipt();
     const keys = claim.split("."); let parent = raw.result;
     for (const key of keys.slice(0, -1)) parent = parent[key] ??= {};
@@ -232,7 +235,7 @@ for (const [claim, value] of [
     assert.equal(f.calls.filter(c => ["worker-show", "worker-read", "task-list"].includes(c.args[1])).length, 0);
   });
 
-  for (const action of ["stop", "release"]) test(`${action} mutation recovery rejects foreign ${claim} without losing raw evidence`, async t => {
+  for (const action of ["stop", "release"]) test(`${action} mutation recovery rejects foreign ${claim}=${JSON.stringify(value)} without losing raw evidence`, async t => {
     const raw = nativeControlReceipt(action, { state: "retained" });
     const keys = claim.split("."); let parent = raw.result;
     for (const key of keys.slice(0, -1)) parent = parent[key] ??= {};
@@ -258,6 +261,109 @@ for (const [claim, value] of [
     }
   });
 }
+
+function outputWithClaim(claim, value) {
+  const reply = statusWithClaim(workspaceIdentity, claim, value);
+  reply.result.transcript = { messages: [{ text: "synthetic bounded output" }], limited: false };
+  return reply;
+}
+
+for (const [claim, value] of identityConflicts) {
+  test(`output identity rejects fresh ${claim}=${JSON.stringify(value)} while preserving independent Task retrieval`, async t => {
+    const raw = outputWithClaim(claim, value);
+    let reports = false;
+    const f = await fixture(t, args => {
+      if (args[1] === "worker-show") return receipt("succeeded");
+      if (args[1] === "worker-read") return raw;
+      if (args[1] === "task-list" && !reports) return { ok: true, result: { tasks: [] } };
+    });
+    const before = await f.adapter.start(request);
+    const rejected = await f.adapter.reconcile(request.requestId);
+    assert.deepEqual(rejected.observations.output.value, raw);
+    assert.equal(rejected.observations.output.incomplete, true);
+    assert.equal(rejected.evidence.output.incomplete, true);
+    assert.equal(rejected.state.resultAvailability, "unavailable");
+    assert.equal(rejected.state.liveness, "live");
+    assert.deepEqual(rejected.identity, before.identity);
+    const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"), "evidence");
+    assert.equal((await readdir(dir)).some(name => name.startsWith("capture-output-")), false);
+    reports = true;
+    const restarted = new OrcaAdapter(f.root, f.cli);
+    const captured = await restarted.reconcile(request.requestId);
+    assert.equal(captured.evidence.report.incomplete, false);
+    assert.equal(captured.state.resultAvailability, "available");
+    assert.deepEqual(captured.evidence.output, rejected.evidence.output);
+    assert.equal((await readdir(dir)).some(name => name.startsWith("capture-output-")), false);
+    assert.equal(f.calls.filter(c => c.args[1] === "task-list").length, 2);
+    assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+  });
+
+  test(`output identity rejects snapshot promotion for ${claim}=${JSON.stringify(value)}`, async t => {
+    const raw = outputWithClaim(claim, value);
+    const f = await fixture(t, args => {
+      if (args[1] === "worker-show") return receipt("succeeded");
+      if (args[1] === "worker-read") return { ok: false, error: { code: "synthetic_source_expired" } };
+      if (args[1] === "task-list") return { ok: true, result: { tasks: [] } };
+    });
+    const snapshot = await f.adapter.start(request);
+    snapshot.state.assignment = "succeeded";
+    snapshot.evidence.output = boundEvidence(raw);
+    const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"), "evidence");
+    await writeFile(path.join(dir, "status.json"), JSON.stringify(snapshot));
+    const saved = await new OrcaAdapter(f.root, f.cli).reconcile(request.requestId);
+    assert.equal((await readdir(dir)).some(name => name.startsWith("capture-output-")), false);
+    assert.deepEqual(saved.evidence.output, snapshot.evidence.output, "historical snapshot stays immutable rather than becoming a validated capture");
+    assert.equal(saved.observations.output.incomplete, true);
+    assert.equal(saved.state.resultAvailability, "unavailable");
+  });
+}
+
+for (const [claim, value] of hostConflicts) test(`status rejects nonlocal host ${JSON.stringify(value)} before downstream reads`, async t => {
+  const f = await fixture(t, args => args[1] === "worker-show" ? statusWithClaim(workspaceIdentity, claim, value) : undefined);
+  const before = await f.adapter.start(request);
+  const saved = await f.adapter.reconcile(request.requestId);
+  assert.deepEqual(saved.identity, before.identity);
+  assert.deepEqual(saved.state, { ...before.state, liveness: "unknown" });
+  assert.deepEqual(saved.observations.status.value.result.projection.host.id, value);
+  assert.equal(saved.observations.error.value.source, "status");
+  assert.equal(f.calls.filter(c => ["worker-read", "task-list"].includes(c.args[1])).length, 0);
+});
+
+for (const shape of ["absent", "null", "matching"]) test(`output identity accepts ${shape} optional claims`, async t => {
+  let raw;
+  if (shape === "absent") raw = { ok: true, result: {} };
+  else {
+    raw = outputWithClaim("projection.host.id", shape === "null" ? null : "local");
+    if (shape === "null") {
+      for (const [claim] of identityConflicts) {
+        const keys = claim.split("."); let parent = raw.result;
+        for (const key of keys.slice(0, -1)) parent = parent[key] ??= {};
+        parent[keys.at(-1)] = null;
+      }
+    }
+  }
+  raw.result.transcript = { messages: [{ text: "synthetic final output" }], limited: false };
+  const f = await fixture(t, args => {
+    if (args[1] === "worker-show") return receipt("succeeded");
+    if (args[1] === "worker-read") return raw;
+  });
+  await f.adapter.start(request);
+  const first = await f.adapter.reconcile(request.requestId);
+  assert.equal(first.evidence.output.incomplete, false);
+  assert.deepEqual(first.evidence.output.value, raw);
+  const historical = structuredClone(first.evidence.output), report = structuredClone(first.evidence.report);
+  const restarted = new OrcaAdapter(f.root, async args => {
+    if (args[1] === "worker-show") return receipt("succeeded");
+    if (args[1] === "worker-read") return outputWithClaim("projection.host.id", false);
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [] } };
+    throw Error("unexpected native command");
+  });
+  const refreshed = await restarted.reconcile(request.requestId);
+  assert.deepEqual(refreshed.evidence.output, historical);
+  assert.deepEqual(refreshed.evidence.report, report);
+  assert.equal(refreshed.observations.output.incomplete, true);
+  assert.equal(refreshed.state.resultAvailability, "available");
+});
 
 for (const source of ["start", "status"]) for (const known of [false, true]) for (const claim of workspaceClaims)
 test(`workspace consistency rejects fresh ${source} attribution: ${claim}, saved address ${known}`, () => {
