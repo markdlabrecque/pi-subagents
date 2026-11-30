@@ -119,7 +119,12 @@ completion or extracted PTY screen.
 - `observations`: latest bounded native status/output/report/error observations.
   Errors, unavailable or foreign-attempt data are incomplete and do not overwrite
   the retained valid `evidence.output`/`evidence.report` captures.
-- `operations`: saved exact stop/release receipts, independent of assignment outcome.
+- `operations`: saved exact stop/release receipts and explicitly returned mutation
+  request IDs, independent of assignment outcome. Identity-only recovery fragments
+  supply durable IDs to live records as well as tombstones when operation snapshot
+  publication was interrupted. Existing operation state and receipt remain unchanged;
+  an unknown reservation plus known ID is still unknown. Conflicting exact IDs or
+  invalid/unsupported operation recovery metadata fail closed, never authorize retry.
 - `notification`: pending, sent, or unknown for the adapter evidence-ready message.
   Native worker_done delivery is managed by Orca; this field does not claim delivery
   merely because the worker reported or the CLI exited zero.
@@ -189,7 +194,8 @@ fingerprint and exact recovery identities/state, not task/output/origin. Minimal
 identity-only recovery fragments are retained alongside it: a late native start or
 stop/release receipt can add exact recovery IDs even if deletion raced the call,
 without restoring deleted evidence or inferring its outcome. `get`/replay merge these
-fragments into the tombstone; ordinary evidence handoff remains blocked. Replay cannot
+fragments into live records or the tombstone; ordinary evidence handoff remains
+blocked after deletion. Replay cannot
 execute again, even after deletion. This does not delete Orca's own transcripts or
 resources, revoke credentials, or securely erase prior filesystem backups. Do not
 manually delete tombstones to obtain a rerun; use a new explicitly approved request ID.

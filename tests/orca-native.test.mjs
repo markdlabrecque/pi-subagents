@@ -393,6 +393,61 @@ for (const action of ["stop", "release"]) {
   });
 }
 
+async function addRecoveryFragment(root, operations) {
+  const value = JSON.stringify({ identity: { host: "local" }, operations });
+  const dir = path.join(root, createHash("sha256").update(request.requestId).digest("hex"));
+  await writeFile(path.join(dir, `recovery-${createHash("sha256").update(value).digest("hex")}.json`), value);
+}
+
+for (const action of ["stop", "release"]) {
+  test(`live ${action} recovers durable mutation ID after interrupted snapshot, preserving uncertainty and rejecting conflicting fragments`, async t => {
+    const nativeRequestId = `exact-${action}-mutation`;
+    const f = await fixture(t, args => args[1] === `worker-${action}` ? { ok: false, result: { requestId: nativeRequestId, state: `${action}_unknown` } } : undefined);
+    await f.adapter.start(request);
+    const original = fs.rename;
+    t.mock.method(fs, "rename", async (source, target) => {
+      if (String(target).endsWith(`/operation-${action}.json`)) throw Object.assign(Error("interrupted operation snapshot"), { code: "EIO" });
+      return original(source, target);
+    });
+    syncBuiltinESMExports();
+    try { await assert.rejects(f.adapter.control(request.requestId, action), /interrupted operation snapshot/); }
+    finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+    const restarted = new OrcaAdapter(f.root, f.cli), expected = { state: "unknown", nativeRequestId };
+    assert.deepEqual((await restarted.get(request.requestId)).operations[action], expected);
+    assert.deepEqual((await restarted.start(request)).operations[action], expected);
+    assert.deepEqual((await restarted.reconcile(request.requestId)).operations[action], expected);
+    const duplicate = await restarted.control(request.requestId, action);
+    assert.deepEqual(duplicate.operations[action], expected); assert.equal(duplicate.state.assignment, "in_progress");
+    await addRecoveryFragment(f.root, { [action]: { nativeRequestId: "conflicting-exact-mutation" } });
+    await assert.rejects(restarted.get(request.requestId), /Conflicting exact recovery/);
+    await assert.rejects(restarted.control(request.requestId, action), /Conflicting exact recovery/);
+    assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 1);
+    assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+  });
+
+  test(`live ${action} recovery preserves recorded receipt and rejects an exact ID conflicting with it`, async t => {
+    const response = { ok: false, result: { requestId: `recorded-${action}`, state: `${action}_unknown`, processAction: "none" } };
+    const f = await fixture(t, args => args[1] === `worker-${action}` ? response : undefined);
+    await f.adapter.start(request);
+    const original = await f.adapter.control(request.requestId, action);
+    const saved = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+    assert.deepEqual(saved.operations[action], original.operations[action]);
+    assert.equal(saved.operations[action].state, "recorded"); assert.deepEqual(saved.operations[action].receipt.value, response);
+    await addRecoveryFragment(f.root, { [action]: { nativeRequestId: "different-recorded-id" } });
+    await assert.rejects(f.adapter.get(request.requestId), /Conflicting exact recovery/);
+    assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 1);
+  });
+}
+
+test("invalid or unsupported recovery operation identities fail closed", async t => {
+  for (const [action, nativeRequestId] of [["stop", ""], ["release", " "], ["stop", 42], ["kill", "unsupported"]]) {
+    const f = await fixture(t); await f.adapter.start(request);
+    await addRecoveryFragment(f.root, { [action]: { nativeRequestId } });
+    await assert.rejects(f.adapter.get(request.requestId), /Invalid exact operation recovery identity/);
+    assert.equal(f.calls.filter(c => ["worker-stop", "worker-release"].includes(c.args[1])).length, 0);
+  }
+});
+
 for (const category of ["stop", "release", "notification"]) for (const contents of ["", '{"state":']) {
   test(`${category} incomplete reservation (${contents.length} bytes) preserves request identity and never repeats the effect`, async t => {
     const f = await fixture(t, args => args[1] === "worker-start" ? receipt("succeeded") : undefined);

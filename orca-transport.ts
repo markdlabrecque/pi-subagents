@@ -189,9 +189,16 @@ export class OrcaAdapter {
         if (old && old !== value) throw new Error(`Conflicting exact recovery ${key}`);
         if (value) (record.identity as any)[key] = value;
       }
-      if (record.deleted) for (const [action, op] of Object.entries(recovery.operations) as [string, { nativeRequestId: string }][]) {
+      for (const [action, op] of Object.entries(recovery.operations) as [string, { nativeRequestId: string }][]) {
+        if (!["stop", "release"].includes(action) || typeof op?.nativeRequestId !== "string" || !op.nativeRequestId.trim())
+          throw new Error("Invalid exact operation recovery identity");
         record.operations ??= {};
-        record.operations[action] = { state: "unknown", nativeRequestId: op.nativeRequestId };
+        const previous = record.operations[action];
+        if (previous?.nativeRequestId && previous.nativeRequestId !== op.nativeRequestId)
+          throw new Error(`Conflicting exact recovery ${action} nativeRequestId`);
+        // A saved mutation ID is actionable recovery metadata, not proof that
+        // the guarded action stopped/released anything. Preserve state/receipt.
+        record.operations[action] = { ...(previous ?? { state: "unknown" }), nativeRequestId: op.nativeRequestId };
       }
     }
     if (record.identity.dispatchId) record.submission = "tracked";
