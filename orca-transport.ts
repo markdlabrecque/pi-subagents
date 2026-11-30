@@ -356,6 +356,7 @@ export class OrcaAdapter {
     if (start.setup !== undefined && start.setup !== "skip") throw new Error("Native Orca setup supports only explicit skip or omitted native defaults");
     if (!allocation && (start.repo || start.name || start.baseBranch || start.setup !== undefined)) throw new Error("Creation options cannot accompany an existing exact workspace");
     if (start.thinking && !start.model) throw new Error("Native Orca thinking requires an explicit provider/model");
+    if (start.runId !== undefined && !nonblank(start.runId)) throw new Error("Native Orca runId requires a nonblank exact Run identity");
     // Origin is captured routing metadata, not a caller-supplied execution parameter.
     const fingerprint = hash(canonical({ ...start, origin: undefined }));
     await mkdir(this.root, { recursive: true, mode: 0o700 });
@@ -369,7 +370,7 @@ export class OrcaAdapter {
     const now = new Date().toISOString();
     const record: OrcaRequest = { version: 1, requestId: start.requestId, fingerprint, origin: start.origin,
       workflowId: start.workflowId, agentId: start.agentId, submission: "submitting",
-      identity: { host: "local" }, state: mapNativeState(undefined), notification: "pending", createdAt: now, updatedAt: now, evidence: {} };
+      identity: { host: "local", ...(start.runId === undefined ? {} : { runId: start.runId }) }, state: mapNativeState(undefined), notification: "pending", createdAt: now, updatedAt: now, evidence: {} };
     // Persist intent BEFORE any native mutation. Failure leaves the reservation in place.
     await this.save(record);
     await this.locked(start.requestId, async () => {
@@ -437,18 +438,18 @@ export class OrcaAdapter {
     try { checkReceiptIdentity(record.identity, output.result); return true; }
     catch { return false; }
   }
+  private async hasCapture(id: string, kind: "output" | "report") {
+    for (let grade = 0; grade < (kind === "output" ? 3 : 2); grade++) if (await this.json(id, `capture-${kind}-${grade}.json`)) return true;
+    return false;
+  }
   private async retain(record: OrcaRequest) {
     const output = record.evidence?.output, report = record.evidence?.report;
     const legacyClip = output?.truncated && output.text && !record.observations?.output;
-    const existing = async (kind: string, grades: number) => {
-      for (let grade = 0; grade < grades; grade++) if (await this.json(record.requestId, `capture-${kind}-${grade}.json`)) return true;
-      return false;
-    };
     // Migrate snapshots only when no independent capture exists. Never promote
     // an earlier in-progress capture merely because the latest outcome changed.
-    if (output && (this.usableOutput(record, output.value) || legacyClip) && !await existing("output", 3))
+    if (output && (this.usableOutput(record, output.value) || legacyClip) && !await this.hasCapture(record.requestId, "output"))
       await this.capture(record, "output", output, legacyClip ? 0 : terminalOutcome(record.state) ? (output.incomplete ? 1 : 2) : 0);
-    if (report && acceptedTaskReport(record, report) && !await existing("report", 2)) {
+    if (report && acceptedTaskReport(record, report) && !await this.hasCapture(record.requestId, "report")) {
       if (!Object.hasOwn(taskReport(report.value), "dispatchId")) report.attribution ??= nativeReportAttribution(record);
       await this.capture(record, "report", report, report.incomplete ? 0 : 1);
     }
@@ -573,6 +574,7 @@ export class OrcaAdapter {
     return this.locked(id, async () => {
       const record = await this.get(id);
       if (record.deleted || !terminalOutcome(record.state) || record.notification !== "pending" || !record.origin) return record;
+      if (!await this.hasCapture(id, "output") && !await this.hasCapture(id, "report")) return record;
       try { await this.write(id, "notification.json", { state: "unknown" }, true); }
       catch (error: any) { if (error.code === "EEXIST") return this.get(id); throw error; }
       record.notification = "unknown";

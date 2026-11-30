@@ -525,6 +525,80 @@ for (const conflict of ["assignee", "both"]) test(`native status ${conflict} ses
   assert.equal(saved.evidence.report, undefined); assert.equal(f.calls.filter(c => c.args[1] === "task-list").length, 0);
 });
 
+const runClaims = ["dispatch.runId", "run.id", "runId", "projection.runId"];
+for (const claim of [...runClaims, "all"]) test(`explicit Run target rejects ${claim} rebinding before identity learning or downstream reads`, async t => {
+  const expectedRun = "run_expected";
+  const raw = JSON.parse(JSON.stringify(claim === "all" ? nativeStatusReceipt({ ...workspaceIdentity, runId: "run_other" }) :
+    statusWithClaim({ ...workspaceIdentity, runId: undefined }, claim, "run_other")));
+  raw.result.requestId = "untrusted-start-mutation";
+  const f = await fixture(t, args => args[1] === "worker-start" ? raw : undefined);
+  const parameters = { ...request, runId: expectedRun };
+  const rejected = await f.adapter.start(parameters);
+  assert.equal(rejected.submission, "unknown");
+  assert.deepEqual(rejected.identity, { host: "local", runId: expectedRun });
+  assert.deepEqual(rejected.evidence.start.value, raw);
+  assert.match(rejected.diagnostic, /runId/);
+  const start = f.calls.find(c => c.args[1] === "worker-start");
+  assert.equal(start.args[start.args.indexOf("--run") + 1], expectedRun);
+  const restarted = new OrcaAdapter(f.root, f.cli);
+  assert.deepEqual((await restarted.start(parameters)).identity, rejected.identity);
+  assert.deepEqual((await restarted.reconcile(request.requestId)).identity, rejected.identity);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+  assert.equal(f.calls.filter(c => ["request-show", "worker-show", "worker-read", "task-list"].includes(c.args[1])).length, 0);
+});
+
+for (const shape of ["matching", "missing", "null"]) test(`explicit Run target survives ${shape} optional native Run claims`, async t => {
+  const expectedRun = "run_expected", identity = { ...workspaceIdentity, runId: expectedRun };
+  const raw = nativeStatusReceipt({ ...identity, runId: shape === "matching" ? expectedRun : shape === "null" ? null : undefined });
+  const f = await fixture(t, args => {
+    if (["worker-start", "worker-show"].includes(args[1])) return raw;
+    if (args[1] === "task-list") return { ok: true, result: { tasks: [nativeTaskRow(identity)] } };
+  });
+  const parameters = { ...request, runId: expectedRun };
+  assert.equal((await f.adapter.start(parameters)).identity.runId, expectedRun);
+  const restarted = new OrcaAdapter(f.root, f.cli), saved = await restarted.reconcile(request.requestId);
+  assert.equal(saved.identity.runId, expectedRun);
+  assert.equal(saved.evidence.report.incomplete, false);
+  const lookup = f.calls.find(c => c.args[1] === "task-list");
+  assert.equal(lookup.args[lookup.args.indexOf("--run") + 1], expectedRun);
+  assert.equal((await restarted.start(parameters)).identity.runId, expectedRun);
+  await assert.rejects(restarted.start({ ...parameters, runId: "run_changed" }), /different parameters/);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("explicit Run target is durable before submission and survives response loss, restart and deletion", async t => {
+  const expectedRun = "run_expected", parameters = { ...request, runId: expectedRun };
+  let beforeSubmission;
+  const f = await fixture(t, async args => {
+    if (args[1] === "worker-start") {
+      beforeSubmission = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+      throw Error("synthetic lost launch response");
+    }
+  });
+  const saved = await f.adapter.start(parameters);
+  assert.equal(beforeSubmission.identity.runId, expectedRun);
+  assert.equal(beforeSubmission.submission, "submitting");
+  assert.equal(saved.submission, "unknown");
+  assert.deepEqual(saved.identity, { host: "local", runId: expectedRun });
+  const restarted = new OrcaAdapter(f.root, f.cli);
+  assert.equal((await restarted.get(request.requestId)).identity.runId, expectedRun);
+  assert.equal((await restarted.start(parameters)).submission, "unknown");
+  await assert.rejects(restarted.start({ ...parameters, runId: "run_changed" }), /different parameters/);
+  assert.equal((await restarted.reconcile(request.requestId)).identity.runId, expectedRun);
+  const tombstone = await restarted.deleteEvidence(request.requestId);
+  assert.equal(tombstone.deleted, true);
+  assert.equal(tombstone.identity.runId, expectedRun);
+  assert.equal((await new OrcaAdapter(f.root, f.cli).start(parameters)).deleted, true);
+  assert.equal(f.calls.length, 1, "response loss never authorizes another native operation");
+});
+
+test("invalid explicit Run targets reject before reserving or submitting", async t => {
+  const f = await fixture(t);
+  for (const runId of ["", " ", null, false]) await assert.rejects(f.adapter.start({ ...request, runId }), /nonblank exact Run/);
+  assert.deepEqual(await f.adapter.list(), []);
+  assert.deepEqual(f.calls, []);
+});
+
 test("same request and parameters replays after completion/restart; parameter changes reject", async t => {
   const f = await fixture(t, args => args[1] === "worker-show" ? receipt("succeeded") : undefined);
   await f.adapter.start(request); await f.adapter.reconcile(request.requestId);
@@ -1221,6 +1295,66 @@ test("explicit evidence deletion leaves minimal durable tombstone that prevents 
   await assert.rejects(restarted.start({ ...request, task: "do more" }), /different parameters/);
   assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
   assert.equal((await restarted.reconcile(request.requestId)).deleted, true);
+});
+
+for (const outcome of ["succeeded", "failed", "cancelled", "interrupted", "abandoned"]) for (const source of ["partial-output", "bounded-output", "accepted-report"]) {
+  test(`evidence-ready ${outcome} notification waits for durable ${source} across restart`, async t => {
+    let ready = false;
+    const f = await fixture(t, args => {
+      if (args[1] === "worker-show") return receipt(outcome);
+      if (args[1] === "worker-read") {
+        if (source === "accepted-report") return { ok: true, result: { dispatchId: "ctx_foreign", transcript: { messages: [], limited: false } } };
+        if (!ready) {
+          if (source === "bounded-output") throw Error("synthetic output transport unavailable");
+          return { ok: false, error: { code: "synthetic_output_unavailable" } };
+        }
+        return { ok: true, result: { dispatchId: "ctx_stage1", transcript: {
+          messages: [{ text: source === "bounded-output" ? "x".repeat(100_000) : "synthetic partial output" }], limited: true,
+        } } };
+      }
+      if (args[1] === "task-list") return { ok: true, result: { tasks: ready && source === "accepted-report" ? [nativeTaskRow(workspaceIdentity, { outcome })] : [] } };
+    });
+    await f.adapter.start(request);
+    const first = await f.adapter.reconcile(request.requestId);
+    assert.equal(first.state.assignment, outcome);
+    assert.equal(first.state.resultAvailability, "unavailable");
+    assert.equal(first.observations.output.incomplete, true);
+    assert.equal((await f.adapter.notify(request.requestId)).notification, "pending");
+    const restarted = new OrcaAdapter(f.root, f.cli);
+    assert.equal((await restarted.notify(request.requestId)).notification, "pending");
+    const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"), "evidence");
+    assert.equal((await readdir(dir)).includes("notification.json"), false, "unavailable diagnostics cannot consume notification admission");
+    assert.equal(f.calls.filter(c => c.args[1] === "send").length, 0);
+    assert.deepEqual((await restarted.get(request.requestId)).observations.output, first.observations.output);
+    ready = true;
+    const captured = await restarted.reconcile(request.requestId);
+    assert.equal(captured.state.resultAvailability, "available");
+    if (source === "accepted-report") assert.equal(captured.evidence.report.incomplete, false);
+    else {
+      assert.equal(captured.evidence.output.incomplete, true, "partial capture is sufficient; full transcripts are not required");
+      assert.equal(captured.evidence.output.truncated, source === "bounded-output");
+    }
+    const afterCapture = new OrcaAdapter(f.root, f.cli);
+    assert.equal((await afterCapture.notify(request.requestId)).notification, "sent");
+    await restarted.notify(request.requestId);
+    const sends = f.calls.filter(c => c.args[1] === "send");
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].args[sends[0].args.indexOf("--to") + 1], request.origin);
+    assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+  });
+}
+
+test("terminal snapshot availability without a result capture cannot consume notification admission", async t => {
+  const f = await fixture(t, args => args[1] === "worker-start" ? receipt("succeeded") : undefined);
+  const snapshot = await f.adapter.start(request);
+  assert.equal((await f.adapter.notify(request.requestId)).notification, "pending");
+  snapshot.state.resultAvailability = "available";
+  snapshot.evidence.output = boundEvidence({ ok: false, error: { code: "synthetic_unavailable" } }, 4096, true);
+  const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"), "evidence");
+  await writeFile(path.join(dir, "status.json"), JSON.stringify(snapshot));
+  assert.equal((await new OrcaAdapter(f.root, f.cli).notify(request.requestId)).notification, "pending");
+  assert.equal((await readdir(dir)).includes("notification.json"), false);
+  assert.equal(f.calls.filter(c => c.args[1] === "send").length, 0);
 });
 
 test("terminal evidence-ready notification targets only stored origin and is not sent twice after restart", async t => {
