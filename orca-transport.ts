@@ -263,7 +263,7 @@ export class OrcaAdapter {
       identity: { host: "local" }, state: mapNativeState(undefined), notification: "pending", createdAt: now, updatedAt: now, evidence: {} };
     // Persist intent BEFORE any native mutation. Failure leaves the reservation in place.
     await this.save(record);
-    return this.locked(start.requestId, async () => {
+    await this.locked(start.requestId, async () => {
       const args = ["orchestration", "worker-start", "--agent", "pi", "--spec-file", "-", "--from", start.origin!, "--worktree", start.worktree];
       for (const [flag, value] of [["--repo", start.repo], ["--name", start.name], ["--base-branch", start.baseBranch],
         ["--model", start.model], ["--effort", start.thinking], ["--run", start.runId]]) if (value) args.push(flag!, value);
@@ -306,8 +306,21 @@ export class OrcaAdapter {
       await this.save(record, "start.json"); // Failure blocks handoff; surviving .next files remain for recovery.
       return record;
     });
+    await this.honorCancellation(start.requestId);
+    return this.get(start.requestId);
+  }
+  private async honorCancellation(id: string) {
+    const record = await this.get(id), intent = await this.json(id, "cancellation.json");
+    if (record.deleted || !record.identity.dispatchId || !intent || !["pending_identity", "requested"].includes(intent.state)) return;
+    // The existing intent is authorization, not a retry. Cross-instance exclusive
+    // stop admission is authoritative even when its receipt remains unknown.
+    const stopped = await this.control(id, "stop");
+    if (stopped.operations?.stop) await this.write(id, "cancellation.json", {
+      ...intent, dispatchId: record.identity.dispatchId, state: "stop_reserved",
+    });
   }
   async reconcile(id: string): Promise<OrcaRequest> {
+    await this.honorCancellation(id);
     return this.locked(id, async () => {
       const record = await this.get(id);
       if (record.deleted) return record;

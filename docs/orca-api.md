@@ -81,7 +81,7 @@ refresh status, bounded output and the exact Task result when available, then at
 an evidence-ready notification after successful persistence. An unreadable native
 record or missing output is explicitly unavailable/incomplete, not successful work.
 
-`cancel` durably records the cancellation request and relays guarded exact-Dispatch `worker-stop`. Missing Dispatch identity leaves cancellation pending, not guessed. A tool abort during submission relays stop after the exact launch receipt is saved; aborting the parent is not itself proof of native exit. Close actions request stop for
+`cancel` durably records the cancellation request and relays guarded exact-Dispatch `worker-stop`. Missing Dispatch identity leaves cancellation pending, not guessed. Once the saved exact Dispatch arrives, launch completion or restart reconciliation honors that existing intent through the same exclusive stop reservation; `stop_reserved` records admission, not proven exit, and unknown stop receipts are never retried. A tool abort during submission relays stop after the exact launch receipt is saved; aborting the parent is not itself proof of native exit. Close actions request stop for
 unsettled assignments, reconcile, and request release only for a terminal native
 assignment. A retained/unknown stop is not silently replaced by release or abandonment.
 Close never deletes the ticket checkout or extension evidence. Each adapter stop/release

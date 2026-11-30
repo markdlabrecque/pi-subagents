@@ -153,6 +153,43 @@ test("interrupted reservation and missing receipts remain unresolved without aut
   assert.equal((await restarted.list()).filter(r => r.submission === "unknown").length, 2);
 });
 
+for (const failure of ["native_unknown", "lost_stop_response"]) test(`cross-instance cancellation before launch receipt honors one exact guarded stop (${failure})`, async t => {
+  const entered = deferred(), resume = deferred();
+  const f = await fixture(t, async args => {
+    if (args[1] === "worker-start") { entered.resolve(); await resume.promise; return receipt(); }
+    if (args[1] === "worker-stop") {
+      if (failure === "lost_stop_response") throw Error("stop reply lost");
+      return { ok: false, result: { state: "stop_unknown", requestId: "exact-stop-request" } };
+    }
+  });
+  const launching = f.adapter.start(request); await entered.promise;
+  const other = new OrcaAdapter(f.root, f.cli);
+  const pending = await other.cancel(request.requestId);
+  assert.equal(pending.evidence.cancellation.value.state, "pending_identity");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-stop").length, 0);
+  resume.resolve(); await launching;
+  const saved = await new OrcaAdapter(f.root, f.cli).reconcile(request.requestId);
+  assert.equal(saved.evidence.cancellation.value.state, "stop_reserved");
+  assert.equal(saved.evidence.cancellation.value.dispatchId, "ctx_stage1");
+  assert.equal(saved.state.assignment, "in_progress");
+  if (failure === "lost_stop_response") assert.equal(saved.operations.stop.state, "unknown");
+  else assert.equal(saved.operations.stop.receipt.value.result.state, "stop_unknown");
+  await Promise.all([other.reconcile(request.requestId), new OrcaAdapter(f.root, f.cli).reconcile(request.requestId)]);
+  const stops = f.calls.filter(c => c.args[1] === "worker-stop");
+  assert.equal(stops.length, 1); assert.equal(stops[0].args.at(-1), "ctx_stage1");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("restart reconciliation consumes pending cancellation after saved launch identity", async t => {
+  const f = await fixture(t); await f.adapter.start(request);
+  const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"));
+  await writeFile(path.join(dir, "cancellation.json"), JSON.stringify({ state: "pending_identity", requestedAt: "before-receipt" }));
+  const saved = await new OrcaAdapter(f.root, f.cli).reconcile(request.requestId);
+  assert.equal(saved.evidence.cancellation.value.state, "stop_reserved");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-stop").length, 1);
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-stop")[0].args.at(-1), "ctx_stage1");
+});
+
 test("cancellation with a lost start receipt stays durably pending for exact native recovery", async t => {
   const f = await fixture(t, args => { if (args[1] === "worker-start") throw Error("lost start receipt"); });
   await f.adapter.start(request);
