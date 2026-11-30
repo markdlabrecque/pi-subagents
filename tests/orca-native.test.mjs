@@ -9,6 +9,7 @@ import test from "node:test";
 import { OrcaAdapter, acceptedTaskReport, boundEvidence, mapNativeState, orcaCLI, orcaExecutable, orcaStateRoot } from "../orca-transport.ts";
 import { acceptedSmokeReport, smokeFirstRequest, startSmokeStageTwo } from "../scripts/orca-native-smoke-steps.mjs";
 import { nativeReportRecord, nativeStatusReceipt, nativeTaskRow } from "./fixtures/orca-native-report.mjs";
+import { nativeControlReceipt } from "./fixtures/orca-native-control.mjs";
 
 const request = { requestId: "ticket-stage-1", task: "Implement the ticket", origin: "orca_session_id:original", model: "openai/test", thinking: "high", worktree: "new-child", repo: "id:repo", baseBranch: "develop", workflowId: "ticket", agentId: "implementation" };
 const workspace = { ok: true, result: { worktree: { id: "repo::/ticket", hostId: "local", identity: { key: "exact-ticket-instance" } } } };
@@ -405,9 +406,9 @@ test("flat existing ledgers remain readable and replay-safe while new snapshots 
 });
 
 for (const action of ["stop", "release"]) test(`cross-instance deletion keeps late ${action} mutation identity only`, async t => {
-  const entered = deferred(), resume = deferred();
+  const entered = deferred(), resume = deferred(), response = nativeControlReceipt(action, { state: "retained" });
   const f = await fixture(t, async args => {
-    if (args[1] === `worker-${action}`) { entered.resolve(); await resume.promise; return { ok: true, result: { requestId: `late-${action}`, state: "retained" } }; }
+    if (args[1] === `worker-${action}`) { entered.resolve(); await resume.promise; return response; }
   });
   await f.adapter.start(request);
   const operation = f.adapter.control(request.requestId, action); await entered.promise;
@@ -415,7 +416,7 @@ for (const action of ["stop", "release"]) test(`cross-instance deletion keeps la
   resume.resolve(); await assert.rejects(operation, /deleted/);
   const saved = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
   assert.equal(saved.deleted, true); assert.equal(saved.identity.dispatchId, "ctx_stage1");
-  assert.deepEqual(saved.operations[action], { state: "unknown", nativeRequestId: `late-${action}` });
+  assert.deepEqual(saved.operations[action], { state: "unknown", nativeRequestId: response.result.mutation.requestId });
   assert.equal(saved.evidence, undefined);
   assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 1);
 });
@@ -596,9 +597,10 @@ async function addRecoveryFragment(root, operations) {
 }
 
 for (const action of ["stop", "release"]) {
-  test(`live ${action} recovers durable mutation ID after interrupted snapshot, preserving uncertainty and rejecting conflicting fragments`, async t => {
-    const nativeRequestId = `exact-${action}-mutation`;
-    const f = await fixture(t, args => args[1] === `worker-${action}` ? { ok: false, result: { requestId: nativeRequestId, state: `${action}_unknown` } } : undefined);
+  test(`nested ${action} recovers durable mutation ID after interrupted snapshot, preserving uncertainty and rejecting conflicting fragments`, async t => {
+    const response = nativeControlReceipt(action, { state: `${action}_unknown` }); response.ok = false;
+    const nativeRequestId = response.result.mutation.requestId;
+    const f = await fixture(t, args => args[1] === `worker-${action}` ? response : undefined);
     await f.adapter.start(request);
     const original = fs.rename;
     t.mock.method(fs, "rename", async (source, target) => {
@@ -621,17 +623,92 @@ for (const action of ["stop", "release"]) {
     assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
   });
 
-  test(`live ${action} recovery preserves recorded receipt and rejects an exact ID conflicting with it`, async t => {
-    const response = { ok: false, result: { requestId: `recorded-${action}`, state: `${action}_unknown`, processAction: "none" } };
+  test(`nested ${action} normal publication/restart/replay preserves exact ID and raw receipt, rejecting conflicting recovery`, async t => {
+    const response = nativeControlReceipt(action), raw = structuredClone(response);
+    const f = await fixture(t, args => args[1] === `worker-${action}` ? response : undefined);
+    const before = await f.adapter.start(request);
+    const original = await f.adapter.control(request.requestId, action);
+    const restarted = new OrcaAdapter(f.root, f.cli), saved = await restarted.start(request);
+    assert.deepEqual(saved.operations[action], original.operations[action]);
+    assert.equal(saved.operations[action].nativeRequestId, raw.result.mutation.requestId);
+    assert.equal(saved.operations[action].state, "recorded"); assert.deepEqual(saved.operations[action].receipt.value, raw);
+    assert.deepEqual(response, raw, "normalization never modifies the native receipt");
+    assert.deepEqual(saved.state, before.state, "a mutation receipt is not a fresh outcome/custody projection");
+    assert.deepEqual((await restarted.control(request.requestId, action)).operations[action], saved.operations[action]);
+    assert.deepEqual((await restarted.reconcile(request.requestId)).operations[action], saved.operations[action]);
+    await addRecoveryFragment(f.root, { [action]: { nativeRequestId: "different-recorded-id" } });
+    await assert.rejects(restarted.get(request.requestId), /Conflicting exact recovery/);
+    await assert.rejects(restarted.control(request.requestId, action), /Conflicting exact recovery/);
+    assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 1);
+    assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+  });
+
+  for (const shape of ["legacy-direct-only", "agreeing-nested-and-direct"]) test(`${action} ${shape} ID compatibility is exact`, async t => {
+    const response = nativeControlReceipt(action);
+    // Direct field is prior adapter/fixture compatibility, not the observed native shape.
+    response.result.requestId = response.result.mutation.requestId;
+    if (shape === "legacy-direct-only") delete response.result.mutation;
+    const raw = structuredClone(response);
     const f = await fixture(t, args => args[1] === `worker-${action}` ? response : undefined);
     await f.adapter.start(request);
-    const original = await f.adapter.control(request.requestId, action);
-    const saved = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
-    assert.deepEqual(saved.operations[action], original.operations[action]);
-    assert.equal(saved.operations[action].state, "recorded"); assert.deepEqual(saved.operations[action].receipt.value, response);
-    await addRecoveryFragment(f.root, { [action]: { nativeRequestId: "different-recorded-id" } });
-    await assert.rejects(f.adapter.get(request.requestId), /Conflicting exact recovery/);
+    const saved = await f.adapter.control(request.requestId, action);
+    assert.equal(saved.operations[action].state, "recorded");
+    assert.equal(saved.operations[action].nativeRequestId, response.result.requestId);
+    assert.deepEqual(saved.operations[action].receipt.value, raw);
+    assert.deepEqual((await new OrcaAdapter(f.root, f.cli).control(request.requestId, action)).operations[action], saved.operations[action]);
     assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 1);
+  });
+
+  for (const [name, result, error] of [
+    ["contradictory-direct", { requestId: "different-mutation" }, /Conflicting explicit control mutation requestId/],
+    ["null-nested", { mutation: { requestId: null } }, /Invalid explicit control mutation requestId/],
+    ["empty-nested", { mutation: { requestId: "" } }, /Invalid explicit control mutation requestId/],
+    ["blank-nested-valid-direct", { mutation: { requestId: " " }, requestId: `native-${action}-mutation` }, /Invalid explicit control mutation requestId/],
+    ["nonstring-nested", { mutation: { requestId: 42 } }, /Invalid explicit control mutation requestId/],
+    ["null-direct", { requestId: null }, /Invalid explicit control mutation requestId/],
+    ["blank-direct", { requestId: " " }, /Invalid explicit control mutation requestId/],
+    ["nonstring-direct", { requestId: { id: "not-a-request-id" } }, /Invalid explicit control mutation requestId/],
+    ["null-container", { mutation: null }, /Invalid native control mutation object/],
+    ["array-container", { mutation: [] }, /Invalid native control mutation object/],
+    ["string-container", { mutation: "not-a-mutation-object" }, /Invalid native control mutation object/],
+  ]) test(`${action} ${name} preserves raw receipt and durable unknown diagnostic without retry`, async t => {
+    const response = nativeControlReceipt(action, result), raw = structuredClone(response);
+    const f = await fixture(t, args => args[1] === `worker-${action}` ? response : undefined);
+    const before = await f.adapter.start(request);
+    const saved = await f.adapter.control(request.requestId, action), operation = saved.operations[action];
+    assert.equal(operation.state, "unknown"); assert.equal(operation.nativeRequestId, undefined);
+    assert.match(operation.diagnostic, error); assert.ok(Buffer.byteLength(operation.diagnostic) <= 1024);
+    assert.deepEqual(operation.receipt.value, raw); assert.deepEqual(response, raw);
+    assert.deepEqual(saved.state, before.state);
+    const restarted = new OrcaAdapter(f.root, f.cli);
+    assert.deepEqual((await restarted.get(request.requestId)).operations[action], operation);
+    assert.deepEqual((await restarted.control(request.requestId, action)).operations[action], operation);
+    assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 1);
+  });
+
+  test(`${action} never infers mutation ID from envelope/message/assignment/session IDs`, async t => {
+    const response = nativeControlReceipt(action, { taskId: "task_stage1", runId: "run_ticket", terminal: "structworker_stage1",
+      message: { id: "report-message" }, mutation: { id: "not-requestId", replayed: false } });
+    const f = await fixture(t, args => args[1] === `worker-${action}` ? response : undefined);
+    await f.adapter.start(request);
+    const operation = (await f.adapter.control(request.requestId, action)).operations[action];
+    assert.equal(operation.state, "recorded"); assert.equal(operation.nativeRequestId, undefined);
+    assert.deepEqual(operation.receipt.value, response);
+    assert.deepEqual((await new OrcaAdapter(f.root, f.cli).control(request.requestId, action)).operations[action], operation);
+    assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 1);
+  });
+
+  test(`${action} existing raw receipt is read/replayed without retroactive metadata enrichment`, async t => {
+    const f = await fixture(t); await f.adapter.start(request);
+    const operation = { state: "recorded", receipt: boundEvidence(nativeControlReceipt(action)) };
+    const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"));
+    const target = path.join(dir, "evidence", `operation-${action}.json`), raw = JSON.stringify(operation);
+    await writeFile(target, raw);
+    const restarted = new OrcaAdapter(f.root, f.cli);
+    assert.deepEqual((await restarted.get(request.requestId)).operations[action], operation);
+    assert.deepEqual((await restarted.control(request.requestId, action)).operations[action], operation);
+    assert.equal(await readFile(target, "utf8"), raw);
+    assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 0);
   });
 }
 

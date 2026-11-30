@@ -127,11 +127,25 @@ completion or extracted PTY screen.
   persistence is outside all native-source error catches and still throws to block
   automatic handoff; report availability does not turn a persistence fault into success.
 - `operations`: saved exact stop/release receipts and explicitly returned mutation
-  request IDs, independent of assignment outcome. Identity-only recovery fragments
-  supply durable IDs to live records as well as tombstones when operation snapshot
-  publication was interrupted. Existing operation state and receipt remain unchanged;
+  request IDs, independent of assignment outcome. Supported controls return the ID
+  at `result.mutation.requestId`, copied separately into `operations[action].nativeRequestId`.
+  The prior direct `result.requestId` form remains adapter/fixture compatibility,
+  not a claim about the currently observed native shape. Every present ID claim must
+  be a nonblank string and all claims must agree exactly; explicit null/empty/foreign
+  claims do not fall back to another field. A present `mutation` container must be
+  a non-null, non-array object. Missing ID claims stay absent: envelope, message,
+  Dispatch/Task/Run/session and original launch IDs are never substitutes.
+  Malformed/contradictory claims leave the operation `unknown` with a bounded
+  `diagnostic` and the unchanged bounded raw receipt, not an accepted ID or retry.
+  Identity-only recovery fragments persist validated IDs **before** operation snapshot
+  publication and supply them to live records as well as tombstones after interrupted
+  publication/deletion. Existing operation state and receipt remain unchanged;
   an unknown reservation plus known ID is still unknown. Conflicting exact IDs or
   invalid/unsupported operation recovery metadata fail closed, never authorize retry.
+  This normalization applies to new control responses only: reading/replaying an
+  older saved receipt does not backfill missing normalized IDs, rewrite its evidence,
+  or repeat its mutation. Historical records may still have the correct ID only in
+  raw evidence; any enrichment or native recovery requires separate authorization.
 - `notification`: pending, sent, or unknown for the adapter evidence-ready message.
   Native worker_done delivery is managed by Orca; this field does not claim delivery
   merely because the worker reported or the CLI exited zero.

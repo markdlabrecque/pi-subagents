@@ -76,7 +76,7 @@ export interface OrcaRequest {
   identity: NativeIdentity; state: NativeState; notification: "pending" | "sent" | "unknown";
   createdAt: string; updatedAt: string; deleted?: true;
   evidence?: Record<string, Evidence>; observations?: Record<string, Evidence>; diagnostic?: string;
-  operations?: Record<string, { state: "requested" | "recorded" | "unknown"; nativeRequestId?: string; receipt?: Evidence }>;
+  operations?: Record<string, { state: "requested" | "recorded" | "unknown"; nativeRequestId?: string; receipt?: Evidence; diagnostic?: string }>;
 }
 export interface NativeStart {
   requestId: string; task: string; model?: string; thinking?: string; origin?: string;
@@ -86,6 +86,20 @@ export interface NativeStart {
 export const terminalOutcome = (state: NativeState) => ["succeeded", "failed", "cancelled", "abandoned", "interrupted"].includes(state.assignment);
 
 const nonblank = (value: unknown): value is string => typeof value === "string" && Boolean(value.trim());
+/** Supported controls return result.mutation.requestId. The direct field is only
+ * prior adapter/fixture compatibility; present claims must be valid and agree. */
+function controlMutationId(result: any): string | undefined {
+  const claims: unknown[] = [];
+  if (result && Object.hasOwn(result, "mutation")) {
+    const mutation = result.mutation;
+    if (!mutation || typeof mutation !== "object" || Array.isArray(mutation)) throw new Error("Invalid native control mutation object");
+    if (Object.hasOwn(mutation, "requestId")) claims.push(mutation.requestId);
+  }
+  if (result && Object.hasOwn(result, "requestId")) claims.push(result.requestId);
+  if (claims.some(value => !nonblank(value))) throw new Error("Invalid explicit control mutation requestId");
+  if (claims.some(value => value !== claims[0])) throw new Error("Conflicting explicit control mutation requestId claims");
+  return claims[0] as string | undefined;
+}
 type ReceiptIdentity = Pick<NativeIdentity, "dispatchId" | "taskId" | "runId" | "sessionHandle">;
 /** Validate every supported present claim before learning any identity or trusting
  * projection state. Missing/null aliases are not claims; no full shape is required.
@@ -533,7 +547,12 @@ export class OrcaAdapter {
       record.operations[action] = { state: "requested" };
       try {
         const receipt = await this.cli(["orchestration", `worker-${action}`, "--dispatch", record.identity.dispatchId]);
-        record.operations[action] = { state: "recorded", nativeRequestId: string(receipt.result?.requestId), receipt: boundEvidence(receipt) };
+        record.operations[action] = { state: "recorded", receipt: boundEvidence(receipt) };
+        try { record.operations[action].nativeRequestId = controlMutationId(receipt.result); }
+        catch (error) {
+          record.operations[action].state = "unknown";
+          record.operations[action].diagnostic = diagnostic(error);
+        }
         // Retain native stop/release receipts verbatim. Only worker-show projection
         // supplies fresh state; success/retained/pending exit codes are not proof.
       } catch (error) {
