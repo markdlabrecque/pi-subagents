@@ -17,6 +17,10 @@ function receipt(outcome = "in_progress", releaseState = "not_requested") {
       outcome, liveness: { verdict: "live" }, resource: { state: "owned", releaseState } },
   } };
 }
+function deferred() {
+  let resolve; const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
 async function fixture(t, handler) {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-native-orca-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -91,6 +95,49 @@ test("concurrent adapter instances reserve one submission and cannot turn an in-
   const second = await new OrcaAdapter(f.root, f.cli).start(request);
   assert.equal(second.submission, "submitting"); finish(); await first;
   assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+test("cross-instance deletion during launch keeps late exact identities without restoring evidence", async t => {
+  const entered = deferred(), resume = deferred();
+  const f = await fixture(t, async args => {
+    if (args[1] === "worker-start") { entered.resolve(); await resume.promise; return receipt(); }
+  });
+  const launching = f.adapter.start(request); await entered.promise;
+  const other = new OrcaAdapter(f.root, f.cli);
+  assert.equal((await other.deleteEvidence(request.requestId)).deleted, true);
+  resume.resolve();
+  await assert.rejects(launching, /deleted/);
+  const saved = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+  assert.equal(saved.deleted, true);
+  assert.equal(saved.identity.dispatchId, "ctx_stage1");
+  assert.equal(saved.identity.taskId, "task_stage1"); assert.equal(saved.identity.runId, "run_ticket");
+  assert.equal(saved.identity.workspaceId, "repo::/ticket"); assert.equal(saved.identity.sessionHandle, "structworker_stage1");
+  assert.equal(saved.identity.nativeRequestId, "native-request");
+  assert.equal(saved.evidence, undefined); assert.equal(saved.origin, undefined);
+  const dir = path.join(f.root, createHash("sha256").update(request.requestId).digest("hex"));
+  for (const name of await readdir(dir)) {
+    assert.ok(name === "deleted.json" || name.startsWith("recovery-"));
+    const text = await readFile(path.join(dir, name), "utf8");
+    assert.ok(!text.includes(request.task) && !text.includes(request.origin) && !text.includes('"evidence"'));
+  }
+  assert.equal((await other.start(request)).identity.dispatchId, "ctx_stage1");
+  assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
+});
+
+for (const action of ["stop", "release"]) test(`cross-instance deletion keeps late ${action} mutation identity only`, async t => {
+  const entered = deferred(), resume = deferred();
+  const f = await fixture(t, async args => {
+    if (args[1] === `worker-${action}`) { entered.resolve(); await resume.promise; return { ok: true, result: { requestId: `late-${action}`, state: "retained" } }; }
+  });
+  await f.adapter.start(request);
+  const operation = f.adapter.control(request.requestId, action); await entered.promise;
+  await new OrcaAdapter(f.root, f.cli).deleteEvidence(request.requestId);
+  resume.resolve(); await assert.rejects(operation, /deleted/);
+  const saved = await new OrcaAdapter(f.root, f.cli).get(request.requestId);
+  assert.equal(saved.deleted, true); assert.equal(saved.identity.dispatchId, "ctx_stage1");
+  assert.deepEqual(saved.operations[action], { state: "unknown", nativeRequestId: `late-${action}` });
+  assert.equal(saved.evidence, undefined);
+  assert.equal(f.calls.filter(c => c.args[1] === `worker-${action}`).length, 1);
 });
 
 test("interrupted reservation and missing receipts remain unresolved without automatic relaunch", async t => {
@@ -248,7 +295,8 @@ test("explicit evidence deletion leaves minimal durable tombstone that prevents 
   const tombstone = await restarted.start(request);
   assert.equal(tombstone.deleted, true); assert.equal(tombstone.evidence, undefined); assert.equal(tombstone.origin, undefined);
   const [dir] = await readdir(f.root);
-  assert.deepEqual(await readdir(path.join(f.root, dir)), ["deleted.json"]);
+  assert.ok((await readdir(path.join(f.root, dir))).every(name => name === "deleted.json" || /^recovery-[a-f0-9]{64}\.json$/.test(name)));
+  assert.equal(tombstone.identity.dispatchId, "ctx_stage1", "minimal recovery identities survive explicit evidence deletion");
   await assert.rejects(restarted.start({ ...request, task: "do more" }), /different parameters/);
   assert.equal(f.calls.filter(c => c.args[1] === "worker-start").length, 1);
   assert.equal((await restarted.reconcile(request.requestId)).deleted, true);

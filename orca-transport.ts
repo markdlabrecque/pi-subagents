@@ -138,14 +138,15 @@ export class OrcaAdapter {
   }
   private async write(id: string, name: string, value: unknown, exclusive = false) {
     const dir = this.directory(id), target = join(dir, name);
-    if (name !== "deleted.json" && await this.json(id, "deleted.json")) throw new Error("Evidence deleted; durable handoff blocked");
+    const recovery = /^recovery-[a-f0-9]{64}\.json$/.test(name);
+    if (name !== "deleted.json" && !recovery && await this.json(id, "deleted.json")) throw new Error("Evidence deleted; durable handoff blocked");
     const temp = `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.next`;
     const file = await open(temp, "wx", 0o600);
     try { await file.writeFile(JSON.stringify(value)); await file.sync(); } finally { await file.close(); }
     // Publish only complete JSON, with atomic no-replace admission for reservations.
     try { if (exclusive) await link(temp, target); else await rename(temp, target); }
     finally { if (exclusive) await unlink(temp); }
-    if (name !== "deleted.json" && await this.json(id, "deleted.json")) {
+    if (name !== "deleted.json" && !recovery && await this.json(id, "deleted.json")) {
       await unlink(target).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
       throw new Error("Evidence deleted concurrently; durable handoff blocked");
     }
@@ -153,13 +154,40 @@ export class OrcaAdapter {
       const directory = await open(path, "r"); try { await directory.sync(); } finally { await directory.close(); }
     }
   }
+  private async remember(record: OrcaRequest) {
+    // Monotonic identity-only fragments survive deletion racing a native reply.
+    // Never put task text, output, routing origins or raw receipts in these files.
+    const operations = Object.fromEntries(Object.entries(record.operations ?? {})
+      .filter(([, op]) => op.nativeRequestId).map(([action, op]) => [action, { nativeRequestId: op.nativeRequestId }]));
+    if (Object.keys(record.identity).every(key => key === "host") && !Object.keys(operations).length) return;
+    const recovery = { identity: record.identity, operations };
+    await this.write(record.requestId, `recovery-${hash(canonical(recovery))}.json`, recovery);
+  }
+  private async recover(record: OrcaRequest): Promise<OrcaRequest> {
+    for (const name of await readdir(this.directory(record.requestId))) if (/^recovery-[a-f0-9]{64}\.json$/.test(name)) {
+      const recovery = await this.json(record.requestId, name);
+      if (!recovery) continue;
+      for (const [key, value] of Object.entries(recovery.identity)) {
+        const old = record.identity[key as keyof NativeIdentity];
+        if (old && old !== value) throw new Error(`Conflicting exact recovery ${key}`);
+        if (value) (record.identity as any)[key] = value;
+      }
+      if (record.deleted) for (const [action, op] of Object.entries(recovery.operations) as [string, { nativeRequestId: string }][]) {
+        record.operations ??= {};
+        record.operations[action] = { state: "unknown", nativeRequestId: op.nativeRequestId };
+      }
+    }
+    if (record.identity.dispatchId) record.submission = "tracked";
+    return record;
+  }
   private async save(record: OrcaRequest, name = "record.json") {
+    await this.remember(record);
     record.updatedAt = new Date().toISOString();
     if (name !== "deleted.json" && await this.json(record.requestId, "deleted.json")) throw new Error("Evidence deleted concurrently; handoff blocked");
     await this.write(record.requestId, name, record);
   }
   async get(id: string): Promise<OrcaRequest> {
-    const deleted = await this.json(id, "deleted.json"); if (deleted) return deleted;
+    const deleted = await this.json(id, "deleted.json"); if (deleted) return this.recover(deleted);
     const record: OrcaRequest | undefined = await this.json(id, "record.json");
     if (!record) throw new Error(`No complete record for ${id}; an interrupted reservation is unresolved, not permission to resubmit`);
     for (const name of ["start.json", "status.json"]) {
@@ -183,7 +211,7 @@ export class OrcaAdapter {
       if (notification.receipt) { record.evidence ??= {}; record.evidence.notification = notification.receipt; }
     }
     // A completed deletion wins over concurrently finishing readers/writers.
-    return await this.json(id, "deleted.json") ?? record;
+    return this.recover(await this.json(id, "deleted.json") ?? record);
   }
   async list(): Promise<OrcaRequest[]> {
     let names: string[];
@@ -347,6 +375,7 @@ export class OrcaAdapter {
       } catch (error) {
         record.operations[action] = { state: "unknown", receipt: boundEvidence({ error: String(error) }, 4096, true) };
       }
+      await this.remember(record);
       await this.write(id, target, record.operations[action]); return this.get(id);
     });
   }
@@ -374,7 +403,7 @@ export class OrcaAdapter {
         identity: record.identity, state: record.state, submission: record.submission, notification: record.notification,
         createdAt: record.createdAt, updatedAt: record.updatedAt, deleted: true };
       await this.save(tombstone, "deleted.json");
-      for (const name of await readdir(this.directory(id))) if (name !== "deleted.json")
+      for (const name of await readdir(this.directory(id))) if (name !== "deleted.json" && !name.startsWith("recovery-"))
         await unlink(join(this.directory(id), name)).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
       return tombstone;
     });

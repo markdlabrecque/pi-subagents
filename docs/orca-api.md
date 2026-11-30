@@ -163,7 +163,11 @@ visible and may require the actual coordinator's supported recovery decision.
 
 No automatic age pruning is used. `deleteEvidence` writes a durable minimal tombstone
 first, then explicitly removes extension evidence. The tombstone retains request ID,
-fingerprint and exact recovery identities/state, not task/output/origin. Replay cannot
+fingerprint and exact recovery identities/state, not task/output/origin. Minimal
+identity-only recovery fragments are retained alongside it: a late native start or
+stop/release receipt can add exact recovery IDs even if deletion raced the call,
+without restoring deleted evidence or inferring its outcome. `get`/replay merge these
+fragments into the tombstone; ordinary evidence handoff remains blocked. Replay cannot
 execute again, even after deletion. This does not delete Orca's own transcripts or
 resources, revoke credentials, or securely erase prior filesystem backups. Do not
 manually delete tombstones to obtain a rerun; use a new explicitly approved request ID.
