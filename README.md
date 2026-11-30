@@ -1,6 +1,6 @@
 # Subagent extension
 
-Delegates bounded tasks to isolated Pi subprocesses. Ordinary calls use a built-in general-purpose agent and need no profile files. Children inherit the parent's model and thinking level and use normal Pi context-file discovery, extensions and compaction. Calls can override model, thinking, timeout and output limit. Every task must supply an explicit, non-blank `cwd`, including workflow resumes and each entry in `tasks` or `chain`; there is no fallback to the parent's directory. The child's project settings (including `defaultTools`) load from that directory. Management calls such as `list`, `cancel`, `closeAgent` and `closeWorkflow` do not require `cwd`.
+Delegates bounded tasks to Pi subprocesses (headless/Herdr), or explicitly selected native Orca-owned Pi workers. The Orca backend has a separate asynchronous [request/result API](docs/orca-api.md), not subprocess/isolation semantics. The remainder of this introduction and the general examples describe headless/Herdr unless stated otherwise. Ordinary calls use a built-in general-purpose agent and need no profile files. Children inherit the parent's model and thinking level and use normal Pi context-file discovery, extensions and compaction. Calls can override model, thinking, timeout and output limit. Every task must supply an explicit, non-blank `cwd`, including workflow resumes and each entry in `tasks` or `chain`; there is no fallback to the parent's directory. The child's project settings (including `defaultTools`) load from that directory. Management calls such as `list`, `cancel`, `closeAgent` and `closeWorkflow` do not require `cwd`.
 
 ## Usage
 
@@ -27,9 +27,9 @@ The parent model calls `subagent` in one of these modes:
 
 ### Read-only reviewers
 
-Set `readOnly: true` on either transport to allow only `read`, `grep`, `find`, and `ls`, intersected with any named profile allowlist. A profile with no matching tools gets no tools. The extension blocks other tool calls and disables extension discovery, MCP, skills, and prompt templates, loading only its own child helpers. This prevents model-invoked shell, file, and hosting writes; it is not an OS sandbox. Models that require a user extension may be unavailable in this mode.
+On headless/Herdr, set `readOnly: true` to allow only `read`, `grep`, `find`, and `ls`, intersected with any named profile allowlist. A profile with no matching tools gets no tools. The extension blocks other tool calls and disables extension discovery, MCP, skills, and prompt templates, loading only its own child helpers. This prevents model-invoked shell, file, and hosting writes; it is not an OS sandbox. Models that require a user extension may be unavailable in this mode.
 
-### Background runs
+### Background runs (headless/Herdr)
 
 Single, parallel (`tasks`), and chain calls accept `background: true`. The tool returns a job id at once, so the parent can keep working or answer the user. One job covers the whole call: cancelling it stops every child in the batch or chain, and once the last child ends, the combined result is posted to the session as a `subagent-background-result` follow-up message that wakes the parent.
 
@@ -56,18 +56,18 @@ Set the execution model in `subagents.json` inside Pi's agent directory (`getAge
 | --- | --- |
 | `headless` | Default. Run a JSON-mode Pi child process without a visible worker tab, even inside Herdr. |
 | `herdr` | Run in a temporary tab using the inherited Herdr caller context. Requires a local absolute `HERDR_SOCKET_PATH` and a non-blank `HERDR_PANE_ID` or `HERDR_WORKSPACE_ID` on a non-Windows host. Missing context warns and falls back to headless. |
-| `orca` | Run an interactive Pi child in an unfocused Orca terminal in the caller's local workspace. Accepts terminal context (`ORCA_TERMINAL_HANDLE`) or structured-chat context (`ORCA_STRUCTURED_SESSION` plus `ORCA_AGENT_SESSION_ID`) on a non-Windows host. Missing context or failed read-only CLI preflight warns and falls back to headless. |
+| `orca` | Submit one native `worker-start --agent pi` assignment per `requestId`. Orca selects structured chat or terminal surface, creates the checkout/session and manages custody. Requires exact placement plus local caller identity on a non-Windows host. Explicit selection fails visibly or returns unresolved uncertainty; **never falls back**. |
 
-**Backend scope:** `herdr-core` is explicitly excluded, not a supported or reserved backend. `executionModel: "herdr-core"` is invalid and warns before falling back to headless; per-call `transport: "herdr-core"` is rejected by the tool schema. `HC_TERMINAL_ID` and other `HC_*` variables do not participate in backend selection. Orca supports local execution only; paired/SSH execution hosts and Windows hosts fall back before allocation because the worker uses a local private socket and filesystem bridge.
+**Backend scope:** `herdr-core` is explicitly excluded, not a supported or reserved backend. `executionModel: "herdr-core"` is invalid and warns before falling back to headless; per-call `transport: "herdr-core"` is rejected by the tool schema. `HC_TERMINAL_ID` and other `HC_*` variables do not participate in backend selection. This Orca adapter pins every CLI call to `--environment local`; remote/paired placement and Windows are unsupported, not headless fallback paths. Orca environment variables or an installed CLI alone never activate it. There is no extra enable flag.
 
-A missing file or absent selection defaults to headless without a warning. Invalid values, a non-object JSON config, malformed JSON, or unreadable configuration warn and fall back to headless rather than blocking dispatch. Warnings appear as UI notifications when available, otherwise on stderr. Configuration is read once per dispatch (for the whole batch or chain), so edits apply to the next dispatch; management calls do not read it.
+A missing file or absent selection defaults to headless without a warning. Invalid values, a non-object JSON config, malformed JSON, or unreadable configuration warn and fall back to headless rather than blocking dispatch. Warnings appear as UI notifications when available, otherwise on stderr. Configuration is read for each tool dispatch (and at session start for explicitly configured Orca reconciliation), so edits apply to the next call. Management actions use the effective backend too; specify `transport: "orca"` when retrieving native requests if it is not configured.
 
 The optional per-call `transport` overrides the file for every worker in that call, including `tasks`, `chain`, background jobs and workflow resumes:
 
 ```ts
 { task: "Review ...", cwd: "/path/to/repo", transport: "headless" }
 { task: "Implement ...", cwd: "/path/to/repo", transport: "herdr" }
-{ task: "Review ...", cwd: "/path/to/repo", transport: "orca", readOnly: true }
+{ task: "Review ...", transport: "orca", requestId: "ticket-review-1", orca: { worktree: "identity:EXACT_ORCA_IDENTITY" } }
 ```
 
 It accepts `headless`, `herdr`, `orca`, and deprecated `herdr-tab`. An explicit override ignores the config file, even if that file is invalid or unreadable. There is no per-task override within a batch.
@@ -84,21 +84,42 @@ If the result channel drops after launch, Pi waits up to seven seconds for evide
 
 Workflow recovery records from the earlier interactive Herdr/Core transport remain protected after migration: neither redispatch (including headless and `freshSession`) nor workflow cleanup can discard an unconfirmed worker. Quit the original Pi gracefully so its bridge records exit, or verify a reboot of the same Linux host, then retry. Recovery only reads saved proof; it never closes a persisted terminal or pane ID. The interactive/Core launcher is not used by the new execution models.
 
-### Watching workers in Orca
+### Native Orca-owned workers
 
-Set `executionModel: "orca"` (or pass `transport: "orca"`) to open a real Pi TUI without changing focus. Each worker, including parallel tasks, chain steps, background jobs and resumed workflow roles, gets its own terminal in the caller's exact workspace. Its working directory is the task's `cwd`. Use the parent session to cancel work; do not send input to the worker TUI.
+Explicit `executionModel: "orca"` or per-call `transport: "orca"` selects native owned Pi sessions. The extension never creates/adopts a terminal, spawns Pi, wraps its SDK/auth, adds child guards, signals workers, or deletes worktrees on this route. Normal Orca Pi configuration and sign-in apply. Orca safeguards and project instructions still apply; permissive does not authorize merge, deploy or credential access.
 
-The CLI executable is selected once: `ORCA_CLI_COMMAND`, otherwise `orca-dev` with `ORCA_DEV_REPO_ROOT`, otherwise `orca-ide` on Linux or `orca` elsewhere. A failed selected executable never falls through to another build (and Linux never starts the GNOME Orca screen reader). The read-only `worktree current` preflight resolves structured chats as well as terminal callers without using focused UI state. Preflight failure warns and runs headlessly. Once terminal allocation is attempted, any allocation, bridge or worker error fails the attempt **without a headless retry**.
+```ts
+// First ticket: Orca allocates the checkout and starts the first native stage.
+{ transport: "orca", requestId: "ticket-42-implement-1",
+  lifecycle: "workflow", workflowId: "ticket-42", agentId: "implement",
+  task: "Implement the approved ticket; report through the native preamble.",
+  model: "openai/MODEL", thinking: "high",
+  orca: { worktree: "new-child", repo: "id:ORCA_REPO_ID", name: "ticket-42", baseBranch: "develop" } }
 
-A trusted one-shot runner is supplied as the terminal's startup command because Orca's agent launcher cannot forward Pi's extension/session/tool flags. Task text, credentials and the child environment travel only over a private local socket, not the CLI command. Pi retains real terminal stdio. Results, usage and tool progress come exclusively from the structured Pi bridge (`herdr-bridge.ts`), never terminal reads or screen text. Success requires both an observed child exit and the bridge's successful settlement record. Read-only restrictions, model/thinking/maxTokens overrides, child delegation guards, workflow sessions and transcript retention are shared with the other execution models.
+// Native worker_done wakes the originating orchestrator. Retrieve bounded evidence.
+{ transport: "orca", action: "result", requestId: "ticket-42-implement-1" }
+{ transport: "orca", action: "closeAgent", requestId: "ticket-42-implement-1" }
 
-Cancellation, parent shutdown, `closeAgent` and `closeWorkflow` stop the owned child through the socket lease and wait for observed exit. Losing the parent connection also stops the child. Workflow recovery proof is persisted **before allocation**. If termination cannot be proved, redispatch (even headless or `freshSession`) and cleanup refuse to discard the role/session. New recovery records use a versioned, single-use launch permit created before proof persistence and terminal allocation. After receiving start, the runner must atomically claim that permit before spawning Pi. Recovery can instead atomically revoke an unclaimed permit and persist a stopped marker, safely recovering even if the parent crashed before allocation; a late runner then refuses to spawn. A claimed permit is not stop proof. Recovery accepts revocation, the runner's observed-exit marker, or a verified reboot of the same Linux host; absent sockets/permits and bridge settlement claims alone are insufficient. After stop proof, a missing first-run session path is recovered only from valid Pi transcripts in the saved session directory, not bridge-local files.
+// Only after outcome, liveness/custody and verification gates are checked:
+// A NEW request ID starts a FRESH session in the SAME returned exact checkout.
+{ transport: "orca", requestId: "ticket-42-review-1",
+  workflowId: "ticket-42", agentId: "review", task: "Review the approved change.",
+  orca: { worktree: "identity:RETURNED_EXACT_TICKET_IDENTITY" } }
+```
 
-Cleanup closes only the exact runtime-scoped terminal handle from this dispatch's allocation receipt, and refuses to close it if the Orca runtime changed. The exact-handle close contract atomically rejects `terminal_handle_stale` if the runtime changes between the check and close; it never targets a replacement terminal. Persisted recovery records never authorize terminal closes. A lost/malformed allocation receipt or changed runtime can leave a terminal requiring manual cleanup; no replacement handle is guessed or recovered by title/list. Cleanup warnings remain separate from the worker's outcome. Unconfirmed recovery scratch directories are retained to preserve exit proof.
+Native sessions are **generic and permissive**, without extension-imposed read-only/tool allowlists, discovery/MCP isolation or nested-delegation guards. `readOnly: true`, profiles, `maxTokens`, `workflowMaxTokens`, `cwd` and `timeoutMinutes` are explicitly rejected, not silently enforced. Use native placement and cancellation; omitted model/thinking uses Orca/Pi defaults, not a hidden parent-model override. Thinking requires an explicit model. Every native request is asynchronous; it does not use `bg-*` jobs or resume a previous Pi conversation. `tasks`/`chain` are rejected on Orca: orchestrators submit individual assignments and own sequencing.
 
-Parallel mode is used only when the parent explicitly supplies `tasks`. Limits are 8 tasks, 4 concurrent tasks, and 30 minutes per child. Each child's model-visible reason, diagnostics, and output share a 50 KB budget.
+Status returns exact Task/Dispatch/Run/workspace/host/session identities, native receipts, outcome, liveness, release/custody, evidence availability and notification state separately. Idle screens and CLI exit zero are not completion. Missing start mutation IDs remain missing; read-request or Task/Dispatch IDs never substitute. A failed/unknown launch never triggers another backend or a replacement assignment.
 
-## Managed workflows: named profiles
+Durable request/results live under `$XDG_STATE_HOME/pi-subagents/orca/` (default `~/.local/state/pi-subagents/orca/`), independent of Pi's potentially temporary per-session agent directory. Keep any state-home override outside Git and temporary directories. Same request ID + same execution parameters retrieves the attempt after restart/completion; different parameters reject. Capture is bounded and marked truncated/incomplete, not secret redaction; full transcript capture is not enabled. Evidence is retained for all outcomes without age pruning, until explicit `deleteEvidence`; minimal durable tombstones prevent replay execution afterwards.
+
+Orca's native completion reports notify the originating orchestrator immediately. On the next originating turn/restart or explicit `reconcile`/`result`, the adapter saves available bounded evidence and sends one evidence-ready notification to the saved origin. Unavailable origins/delivery remain pending/unknown and retrievable; persistence failure blocks notification/handoff. Restart reconciliation never relaunches work or advances a stage. If a launch response and its native mutation ID are both lost, the request remains unresolved; absence of an Orca receipt is never proof that nothing ran.
+
+Cancellation and close relay exact guarded `worker-stop`/`worker-release` operations. Retained, pending and unknown receipts stay visible; they do not authorize raw cleanup or another stage. Release preserves the ticket checkout. The orchestrator separately authorizes final Orca workspace cleanup after verification/ship custody is clear. There is no platform-wide writer exclusion or OS containment; per-request duplicate suppression is bookkeeping, not filesystem protection.
+
+See [API and recovery details](docs/orca-api.md) and the [authorization-gated native smoke](docs/orca-native-smoke.md). Extension implementation, live acceptance, installation/publication and availability of the separately maintained [custom-workflow skill](https://github.com/markdlabrecque/custom-workflow) are distinct: this repository does not install or update that skill.
+
+## Managed workflows: named profiles (headless/Herdr only)
 
 This is a breaking tool-contract change. To retain named profiles, set `PI_SUBAGENT_PROFILES=1` in the launching process and relaunch Pi. Only the exact value `1` enables them; changing the environment after registration does not change the running session. Factory's owner must update and verify its launcher before Factory adopts this version. This extension does not change Factory.
 
@@ -144,7 +165,7 @@ providers.set("my-package", () => [
 
 Providers are called on every discovery, so edits to their sources apply to the next dispatch. Their profiles count as user scope; a file in `~/.pi/agent/agents` with the same name wins. Entries without `name`, `description` or `systemPrompt`, or with an invalid `thinking`, are skipped.
 
-## Isolation and lifecycle
+## Isolation and lifecycle (headless/Herdr only)
 
 - Terminal lifecycle (the default) preserves the original one-job behavior.
 - Workflow lifecycle persists metadata under `~/.pi/agent/runtime/subagent-workflows/` and resumes the same session for a stable `(workflowId, agentId)`, including its resolved output-token limit. `freshSession: true` starts a new context without deleting a running or retained session.
@@ -191,7 +212,7 @@ The lifecycle suite discovers Pi in `~/.local/lib/node_modules` or the global np
 PI_TEST_AGENT_ROOT=/path/to/node_modules/@earendil-works/pi-coding-agent node --test tests/*.test.mjs
 ```
 
-Config resolution and Orca executable/receipt validation are unit-tested. Dispatch tests use local socket/child fixtures and a fake Orca CLI executable to prove unfocused interactive invocation, structured-only results, workflow resume, cancellation/closure, preflight-only fallback and stale-runtime/recovery safety. They do not contact a live terminal server or model provider.
+Config selection, native receipt mapping, replay/recovery, bounded all-outcome evidence, tombstones and originating notifications are unit-tested. A fake native CLI exercises the real subprocess boundary and extension routing without creating agents; no-opt-in regressions retain headless/Herdr restrictions, fallback and retention. Legacy socket/permit tests cover migration guards only, not native Orca acceptance. The separately authorized [native smoke](docs/orca-native-smoke.md) is still required to prove actual owned launch/report/release and same-checkout stage reuse.
 
 ## UI
 
